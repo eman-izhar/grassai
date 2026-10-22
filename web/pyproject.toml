@@ -7,3 +7,6 @@ dependencies = [
     "numpy",
     "Pillow",
 ]
+
+[tool.vercel]
+entrypoint = "app.main:app"

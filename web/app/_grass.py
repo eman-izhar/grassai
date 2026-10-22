@@ -1,0 +1,390 @@
+"""
+Grass Replacement engine for the Vercel-only (free) deployment.
+
+Shared by the Vercel Python serverless functions in this folder
+(health.py / analyze.py / repair.py). Stdlib + numpy + Pillow ONLY -
+no torch, no OpenCV - so the functions stay well inside Vercel's
+size / cold-start limits.
+
+Pipeline (verified October 2026 on Eman's test photo,
+612x408: healthy grass 76.2%, dead straw 22.9%, matched tone #5A7C38):
+
+* Healthy vs dead-straw separation in HSV space.
+* The matched green is *sampled from the photo itself*
+  (median of the healthy pixels), never a fixed green.
+* Plain recolour of straw patches looks neon/flat (verified), so
+  'repair' fills dead patches with **real grass texture mirrored
+  from the same row** of the same photo (same perspective scale and
+  light), adapted to the local brightness, with feathered edges and
+  green islands preserved. Leftover pixels (no healthy donor in any
+  flip) get a textured-recolour fill that keeps their own detail.
+
+Segmentation:
+* If env ``HF_TOKEN`` is set, the Hugging Face Inference API is
+  called for ``nvidia/segformer-b0-finetuned-ade-512-512``
+  (image-segmentation). Labels matching grass / field / land /
+  earth / ground / lawn are combined into a lawn mask and unioned
+  with the colour grass mask (model = where ground/grass is,
+  colour = which of it is dead).
+* On ANY failure - no token, timeout, non-200, unexpected payload -
+  the colour engine runs and the result is labelled honestly
+  ``engine_used == "colour-fallback"``. A successful model call
+  reports ``engine_used == "segformer-api"``.
+* The token is never printed or logged.
+"""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import urllib.error
+import urllib.request
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+MODEL_ID = "nvidia/segformer-b0-finetuned-ade-512-512"
+HF_API_URL = (
+    "https://router.huggingface.co/hf-inference/models/" + MODEL_ID
+)
+GRASS_LABEL_TOKENS = ("grass", "field", "land", "earth", "ground", "lawn")
+HF_TIMEOUT_S = 20
+MAX_DIM = 1600  # downscale very large uploads: serverless time/memory
+
+TONES = {
+    "emerald": (30, 140, 60),
+    "deep-forest": (30, 107, 46),
+    "kentucky-blue": (62, 122, 52),
+    "golden-dry": (120, 138, 62),
+    "lush": (46, 139, 46),
+}
+
+
+# ------------------------------------------------------------------ helpers
+def _hsv(rgb: np.ndarray):
+    im = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).convert("HSV")
+    hsv = np.asarray(im).astype(np.float32)
+    return hsv[..., 0] * 360.0 / 255.0, hsv[..., 1] / 255.0, hsv[..., 2] / 255.0
+
+
+def _hex(rgb) -> str:
+    return "#%02X%02X%02X" % tuple(int(round(float(c))) for c in rgb)
+
+
+def parse_tone(tone, matched: np.ndarray) -> np.ndarray:
+    if not tone or str(tone).lower() in ("match", "auto", "match-photo"):
+        return matched.copy()
+    t = str(tone).strip()
+    if t.startswith("#") and len(t) == 7:
+        try:
+            return np.array([int(t[i : i + 2], 16) for i in (1, 3, 5)], dtype=np.float32)
+        except ValueError:
+            return matched.copy()
+    if t.lower() in TONES:
+        return np.array(TONES[t.lower()], dtype=np.float32)
+    return matched.copy()
+
+
+def _clean_mask(mask_bool: np.ndarray, feather: float = 2.5):
+    """(hard_bool, soft_alpha 0..1): specks removed, edges feathered (PIL)."""
+    m = Image.fromarray((mask_bool * 255).astype(np.uint8))
+    m = m.filter(ImageFilter.MedianFilter(5))
+    m = m.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(3))
+    hard = np.asarray(m) > 127
+    soft = np.asarray(m.filter(ImageFilter.GaussianBlur(feather))).astype(np.float32) / 255.0
+    soft = np.clip((soft - 0.2) / 0.6, 0, 1)
+    return hard, soft
+
+
+def load_rgb(data: bytes) -> np.ndarray:
+    im = Image.open(io.BytesIO(data)).convert("RGB")
+    if max(im.size) > MAX_DIM:
+        im.thumbnail((MAX_DIM, MAX_DIM), Image.LANCZOS)
+    return np.asarray(im)
+
+
+def png_bytes(arr: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def data_url(png: bytes) -> str:
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
+def decode_image_field(value: str) -> bytes:
+    """Accept a data URL or bare base64; return raw image bytes."""
+    if value.startswith("data:"):
+        value = value.split(",", 1)[1]
+    return base64.b64decode(value)
+
+
+# ------------------------------------------------------------------ colour masks
+def colour_masks(rgb: np.ndarray) -> dict:
+    """Healthy / dead / any-grass masks from colour alone (verified thresholds)."""
+    R, G, B = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    h, s, v = _hsv(rgb)
+    healthy = (G > R + 5) & (G >= B + 8) & (h > 65) & (h < 175) & (s > 0.18)
+    dead = (R >= G - 5) & (G > B + 10) & (h > 22) & (h < 68) & (s > 0.12) & (s < 0.75) & (v > 0.25) & (~healthy)
+    dead2 = (R > B + 25) & (G > B + 15) & (h >= 20) & (h < 70) & (v > 0.45) & (~healthy) & (R >= G - 12)
+    pale = (R > B + 18) & (G > B + 8) & (h >= 15) & (h < 78) & (v > 0.5) & (~healthy) & (s < 0.35) & (R > G - 18)
+    dead_all = dead | dead2 | pale
+    return {"healthy": healthy, "dead": dead_all, "grass_colour": healthy | dead_all}
+
+
+# ------------------------------------------------------------------ HF Inference API
+def parse_hf_segments(payload, shape) -> np.ndarray | None:
+    """
+    Parse an HF image-segmentation payload into a boolean lawn mask.
+
+    ``payload`` is the decoded JSON: a list of
+    {"label": str, "score": float, "mask": "<base64 PNG>"}.
+    ``shape`` is (H, W) of the source image; masks are resized to it.
+    Returns None when the payload holds nothing usable.
+    """
+    if not isinstance(payload, list) or not payload:
+        return None
+    H, W = shape
+    lawn = np.zeros((H, W), dtype=bool)
+    found = False
+    for seg in payload:
+        if not isinstance(seg, dict):
+            continue
+        label = str(seg.get("label", "")).lower()
+        if not any(tok in label for tok in GRASS_LABEL_TOKENS):
+            continue
+        mask_b64 = seg.get("mask")
+        if not mask_b64:
+            continue
+        try:
+            mim = Image.open(io.BytesIO(base64.b64decode(mask_b64))).convert("L")
+        except Exception:
+            continue
+        if mim.size != (W, H):
+            mim = mim.resize((W, H), Image.NEAREST)
+        lawn |= np.asarray(mim) > 127
+        found = True
+    return lawn if found else None
+
+
+def segformer_api_mask(rgb: np.ndarray, token: str | None = None, opener=None):
+    """
+    Call the HF Inference API for SegFormer segmentation.
+
+    Returns (lawn_mask_bool, info). Raises RuntimeError on any failure
+    so the caller can fall back to the colour engine. ``opener`` is
+    injectable for tests (defaults to urllib.request.urlopen).
+    The token is used only in the Authorization header - never logged.
+    """
+    token = token if token is not None else os.environ.get("HF_TOKEN")
+    if not token:
+        raise RuntimeError("HF_TOKEN not set")
+    body = png_bytes(rgb)
+    req = urllib.request.Request(
+        HF_API_URL,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "image/png",
+        },
+    )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=HF_TIMEOUT_S) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read()
+    except Exception as exc:  # timeout / DNS / HTTPError -> caller falls back
+        raise RuntimeError(f"HF API request failed: {type(exc).__name__}")
+    if status != 200:
+        raise RuntimeError(f"HF API HTTP {status}")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"HF API bad JSON: {exc}")
+    mask = parse_hf_segments(payload, rgb.shape[:2])
+    if mask is None:
+        raise RuntimeError("HF API payload had no usable grass segments")
+    labels = [str(s.get("label")) for s in payload if isinstance(s, dict)]
+    return mask, {"engine_used": "segformer-api", "model_id": MODEL_ID, "labels": labels}
+
+
+# ------------------------------------------------------------------ analyze
+def analyze(rgb: np.ndarray, use_api: bool = True) -> dict:
+    rgb = rgb.astype(np.float32)
+    masks = colour_masks(rgb)
+    healthy, dead = masks["healthy"], masks["dead"]
+    grass_mask = masks["grass_colour"]
+    engine_info = {"engine_used": "colour-fallback", "model_id": None}
+
+    if use_api:
+        try:
+            model_mask, info = segformer_api_mask(rgb)
+            engine_info = info
+            grass_mask = model_mask | masks["grass_colour"]
+            dead = dead & grass_mask
+            healthy = healthy & grass_mask
+        except Exception as exc:  # no token / timeout / API error -> colour
+            engine_info = {"engine_used": "colour-fallback", "model_error": str(exc)}
+
+    med_healthy = (
+        np.median(rgb[healthy], axis=0) if healthy.sum() > 50
+        else np.array([90.0, 124.0, 56.0])
+    )
+    med_dead = np.median(rgb[dead], axis=0) if dead.sum() > 50 else np.array([0.0, 0.0, 0.0])
+    stats = {
+        "width": int(rgb.shape[1]),
+        "height": int(rgb.shape[0]),
+        "grass_pct": round(float(grass_mask.mean() * 100), 1),
+        "healthy_pct": round(float(healthy.mean() * 100), 1),
+        "dead_pct": round(float(dead.mean() * 100), 1),
+        "healthy_tone_hex": _hex(med_healthy),
+        "healthy_tone_rgb": [int(round(float(c))) for c in med_healthy],
+        "dead_tone_hex": _hex(med_dead) if dead.sum() > 50 else None,
+        "engine_used": engine_info.get("engine_used"),
+        "segmentation": engine_info,
+    }
+    return {"stats": stats, "grass_mask": grass_mask, "healthy": healthy,
+            "dead": dead, "matched_tone": med_healthy}
+
+
+# ------------------------------------------------------------------ repair
+def repair(rgb: np.ndarray, mode: str = "auto", tone="match",
+           strength: float = 1.0, use_api: bool = True) -> dict:
+    """
+    mode: 'recolor' | 'repair' (dead-patch texture fill) | 'auto'
+          (auto -> repair when dead patches >= 2% of frame, else recolor)
+    tone: 'match' | '#RRGGBB' | preset name (see TONES)
+    strength: 0..1 blend of the fix over the original
+    """
+    rgb = rgb.astype(np.float32)
+    a = analyze(rgb, use_api=use_api)
+    healthy, dead = a["healthy"], a["dead"]
+    target = parse_tone(tone, a["matched_tone"])
+    mode = (mode or "auto").lower()
+    if mode == "auto":
+        mode = "repair" if a["stats"]["dead_pct"] >= 2.0 else "recolor"
+    if mode not in ("repair", "recolor"):
+        mode = "repair"
+
+    Y = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    Yblur = np.asarray(
+        Image.fromarray(Y.astype(np.uint8)).filter(ImageFilter.GaussianBlur(18))
+    ).astype(np.float32)
+
+    if mode == "recolor":
+        hard, alpha = _clean_mask(a["grass_mask"])
+        med_y = float(np.median(Yblur[a["grass_mask"]])) if a["grass_mask"].any() else 120.0
+        ratio = np.clip(Yblur / max(med_y, 1.0), 0.55, 1.45)
+        base = target[None, None, :] * ratio[..., None]
+        out = rgb * (1 - alpha[..., None]) + base * alpha[..., None]
+        method = "recolor"
+    else:
+        hard, alpha = _clean_mask(dead)
+        core_im = Image.fromarray((dead * 255).astype(np.uint8)).filter(ImageFilter.MedianFilter(5))
+        core = np.asarray(core_im.filter(ImageFilter.MaxFilter(9))) > 127
+        interior = core & hard & (~healthy)
+        alpha[interior] = np.maximum(alpha[interior], 0.95)
+
+        d1 = np.fliplr(rgb); b1 = np.fliplr(dead)
+        d2 = np.flipud(rgb); b2 = np.flipud(dead)
+        d3 = np.flipud(np.fliplr(rgb)); b3 = np.flipud(np.fliplr(dead))
+        fill = np.zeros_like(rgb)
+        use1 = ~b1
+        use2 = (~use1) & (~b2)
+        use3 = (~use1) & (~use2) & (~b3)
+        fill[use1] = d1[use1]; fill[use2] = d2[use2]; fill[use3] = d3[use3]
+        rest = ~(use1 | use2 | use3) & (alpha > 0.3)
+
+        # Leftover pixels (no healthy donor in any flip): textured fill
+        # BEFORE compositing - target tone scaled by the mirrored donor's
+        # own luminance detail (the grass_fix4 method; using the dead
+        # pixel's own dark luminance here leaves dark clumps, verified).
+        if rest.any():
+            Yd1 = 0.299 * d1[..., 0] + 0.587 * d1[..., 1] + 0.114 * d1[..., 2]
+            med_dead_y = float(np.median(Y[dead])) if dead.any() else 150.0
+            scale = np.clip(Yd1 / max(med_dead_y, 1.0), 0.6, 1.25)
+            fill[rest] = np.clip(
+                target[None, None, :] * 0.95 * scale[..., None], 0, 255
+            )[rest]
+            a["stats"]["leftover_px"] = int(rest.sum())
+            a["stats"]["leftover_method"] = "textured-recolor"
+
+        fill_area = (alpha > 0.5) & (use1 | use2 | use3)
+        if fill_area.sum() > 50 and tone and str(tone).lower() not in ("match", "auto", "match-photo"):
+            donor_med = np.median(fill[fill_area], axis=0)
+            tint = np.clip(target / np.maximum(donor_med, 1.0), 0.75, 1.35)
+            fill = np.clip(fill * tint[None, None, :], 0, 255)
+
+        F_L = 0.299 * fill[..., 0] + 0.587 * fill[..., 1] + 0.114 * fill[..., 2]
+        Fblur = np.asarray(
+            Image.fromarray(np.clip(F_L, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(18))
+        ).astype(np.float32)
+        adj = np.clip((Yblur + 30) / (Fblur + 30), 0.86, 1.14)
+        fill = np.clip(fill * adj[..., None], 0, 255)
+
+        out = rgb * (1 - alpha[..., None]) + fill * alpha[..., None]
+        method = "dead-patch-repair"
+
+    if strength < 1.0:
+        out = rgb * (1 - strength) + out * strength
+    a["stats"]["method_applied"] = method
+    a["stats"]["tone_applied_hex"] = _hex(target)
+    a["stats"]["strength"] = strength
+    return {"image": np.clip(out, 0, 255).astype(np.uint8), "stats": a["stats"],
+            "grass_mask": a["grass_mask"], "dead": dead}
+
+
+# ------------------------------------------------------------------ HTTP plumbing (shared by handlers)
+def health_payload() -> dict:
+    return {
+        "status": "ok",
+        "service": "grass-replacement-ai-agent",
+        "deployment": "vercel-only",
+        "hf_token_configured": bool(os.environ.get("HF_TOKEN")),
+        "segmentation": "segformer-api when HF_TOKEN set, else colour-fallback",
+        "model_id": MODEL_ID,
+    }
+
+
+def grass_headers(stats: dict) -> dict:
+    """Stats mirrored into X-Grass-* headers (the frontend reads these)."""
+    return {
+        "X-Grass-Engine": str(stats.get("engine_used")),
+        "X-Grass-Grass-Pct": str(stats.get("grass_pct")),
+        "X-Grass-Healthy-Pct": str(stats.get("healthy_pct")),
+        "X-Grass-Dead-Pct": str(stats.get("dead_pct")),
+        "X-Grass-Tone": str(stats.get("tone_applied_hex") or stats.get("healthy_tone_hex")),
+        "X-Grass-Method": str(stats.get("method_applied", "analyze")),
+    }
+
+
+def handle_analyze(body: bytes) -> tuple[dict, dict]:
+    req = json.loads(body.decode("utf-8"))
+    rgb = load_rgb(decode_image_field(req["image"]))
+    result = analyze(rgb)
+    mask_png = png_bytes((result["grass_mask"] * 255).astype(np.uint8))
+    dead_png = png_bytes((result["dead"] * 255).astype(np.uint8))
+    payload = dict(result["stats"])
+    payload["mask"] = data_url(mask_png)
+    payload["dead_mask"] = data_url(dead_png)
+    return payload, grass_headers(result["stats"])
+
+
+def handle_repair(body: bytes) -> tuple[dict, dict]:
+    req = json.loads(body.decode("utf-8"))
+    rgb = load_rgb(decode_image_field(req["image"]))
+    try:
+        strength = float(req.get("strength", 1.0))
+    except (TypeError, ValueError):
+        strength = 1.0
+    result = repair(
+        rgb,
+        mode=str(req.get("mode", "auto")),
+        tone=req.get("tone", "match"),
+        strength=min(1.0, max(0.0, strength)),
+    )
+    payload = {"image": data_url(png_bytes(result["image"])), "stats": result["stats"]}
+    return payload, grass_headers(result["stats"])

@@ -1,1 +1,1 @@
-{"functions":{"api/*.py":{"maxDuration":60}}}
+{"functions":{"app/main.py":{"maxDuration":60}}}
