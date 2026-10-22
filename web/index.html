@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grass Replacement AI Agent</title>
+<style>
+  :root{--bg:#0b1f16;--card:#12291d;--line:#1f4530;--txt:#e7f4ec;--mut:#9dbfab;--acc:#3ecf6f;--acc2:#58b8d8}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt)}
+  header{padding:20px 16px 6px;text-align:center}
+  header h1{margin:0;font-size:26px} header p{color:var(--mut);margin:6px 0 2px}
+  #status{font-size:13px;color:var(--acc2);min-height:18px;text-align:center}
+  main{max-width:980px;margin:0 auto;padding:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
+  #drop{border:2px dashed var(--line);border-radius:12px;padding:28px;text-align:center;cursor:pointer;color:var(--mut)}
+  #drop.over{border-color:var(--acc);color:var(--txt)}
+  .row{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
+  label{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
+  select,input[type=color]{background:#0d2016;color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:7px}
+  input[type=range]{accent-color:var(--acc)}
+  button{background:var(--acc);color:#06230f;border:0;border-radius:10px;padding:11px 22px;font-weight:700;cursor:pointer}
+  button:disabled{opacity:.45;cursor:wait}
+  a.dl{display:inline-block;background:var(--acc2);color:#06202e;border-radius:10px;padding:11px 18px;font-weight:700;text-decoration:none}
+  .compare{position:relative;overflow:hidden;border-radius:12px;line-height:0;max-width:100%}
+  .compare img{width:100%;display:block}
+  .compare .top{position:absolute;inset:0}
+  .compare .top img{height:100%;object-fit:cover}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+  .stat{background:#0d2016;border:1px solid var(--line);border-radius:10px;padding:10px}
+  .stat b{display:block;font-size:18px;color:var(--txt)} .stat span{font-size:12px;color:var(--mut)}
+  .swatches{display:flex;gap:8px;flex-wrap:wrap}
+  .sw{width:30px;height:30px;border-radius:8px;border:2px solid transparent;cursor:pointer}
+  .sw.sel{border-color:#fff}
+  #log{font-size:13px;color:var(--mut);white-space:pre-wrap}
+  canvas{display:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>🌿 Grass Replacement AI Agent</h1>
+  <p>Detect the lawn, repair dead patches with real grass from the same photo, matched to its own light.</p>
+  <div id="status">checking backend…</div>
+</header>
+<main>
+  <div class="card">
+    <div id="drop">Tap or drop a photo here<input type="file" id="file" accept="image/*" hidden></div>
+    <div class="row" style="margin-top:14px">
+      <div><label>Mode</label>
+        <select id="mode">
+          <option value="auto" selected>Auto (AI API → local fallback)</option>
+          <option value="repair">Dead Patch Repair</option>
+          <option value="recolor">Recolour only</option>
+        </select></div>
+      <div><label>Tone</label>
+        <select id="tone">
+          <option value="match" selected>Match photo</option>
+          <option value="emerald">Emerald</option>
+          <option value="deep-forest">Deep Forest</option>
+          <option value="kentucky-blue">Kentucky Blue</option>
+          <option value="golden-dry">Golden Dry</option>
+          <option value="lush">Lush</option>
+          <option value="custom">Custom colour →</option>
+        </select></div>
+      <div><label>Custom</label><input type="color" id="custom" value="#2e8c3c"></div>
+      <div style="flex:1;min-width:160px"><label>Strength <span id="sv">100%</span></label>
+        <input type="range" id="strength" min="0" max="100" value="100" style="width:100%"></div>
+      <div><label>&nbsp;</label><button id="run" disabled>Fix my grass</button></div>
+    </div>
+    <div id="log" style="margin-top:10px"></div>
+  </div>
+
+  <div class="card" id="resultCard" hidden>
+    <div class="compare" id="cmp">
+      <img id="beforeImg" alt="before">
+      <div class="top" id="topWrap"><img id="afterImg" alt="after"></div>
+    </div>
+    <label style="margin-top:10px">Before ⟷ After</label>
+    <input type="range" id="cmpRange" min="0" max="100" value="50" style="width:100%">
+    <div class="row" style="margin-top:10px">
+      <a class="dl" id="download" download="grass-fixed.png">Download PNG</a>
+    </div>
+  </div>
+
+  <div class="card" id="statsCard" hidden>
+    <div class="stats">
+      <div class="stat"><b id="stEngine">–</b><span>Engine used</span></div>
+      <div class="stat"><b id="stMethod">–</b><span>Method</span></div>
+      <div class="stat"><b id="stGrass">–</b><span>Grass coverage</span></div>
+      <div class="stat"><b id="stHealthy">–</b><span>Healthy grass</span></div>
+      <div class="stat"><b id="stDead">–</b><span>Dead patches</span></div>
+      <div class="stat"><b id="stTone">–</b><span>Tone</span></div>
+    </div>
+  </div>
+  <canvas id="work"></canvas>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+let srcImg=null, srcDataURL=null;
+const PRESETS={emerald:[30,140,60],"deep-forest":[30,107,46],"kentucky-blue":[62,122,52],"golden-dry":[120,138,62],lush:[46,139,46]};
+
+// ---------- backend status ----------
+fetch("/api/health").then(r=>r.json()).then(h=>{
+  $("status").textContent = h.hf_token_configured
+    ? "Backend online · SegFormer AI via HF API"
+    : "Backend online · colour engine (add HF_TOKEN for SegFormer AI)";
+}).catch(()=>{ $("status").textContent="Backend API not reachable — local mode will be used automatically"; });
+
+// ---------- input ----------
+const drop=$("drop"), file=$("file");
+drop.onclick=()=>file.click();
+["dragover","dragleave","drop"].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.toggle("over",e==="dragover");}));
+drop.addEventListener("drop",ev=>{ if(ev.dataTransfer.files[0]) loadFile(ev.dataTransfer.files[0]); });
+file.onchange=()=>{ if(file.files[0]) loadFile(file.files[0]); };
+$("strength").oninput=e=>$("sv").textContent=e.target.value+"%";
+$("cmpRange").oninput=e=>{ $("topWrap").style.clipPath=`inset(0 0 0 ${e.target.value}%)`; };
+
+function loadFile(f){
+  const rd=new FileReader();
+  rd.onload=()=>{ srcDataURL=rd.result; const im=new Image();
+    im.onload=()=>{ srcImg=im; $("run").disabled=false; log("Photo loaded: "+im.naturalWidth+"×"+im.naturalHeight+". Tap “Fix my grass”."); };
+    im.src=srcDataURL; };
+  rd.readAsDataURL(f);
+}
+function log(m){ $("log").textContent=m; }
+
+// ---------- run: API first, local fallback ----------
+$("run").onclick=async()=>{
+  if(!srcImg) return;
+  $("run").disabled=true;
+  const mode=$("mode").value, tone=$("tone").value==="custom"?$("custom").value:$("tone").value,
+        strength=$("strength").value/100;
+  try{
+    log("Asking the AI backend…");
+    const r=await fetch("/api/repair",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({image:srcDataURL,mode,tone,strength})});
+    if(!r.ok) throw new Error("API "+r.status);
+    const j=await r.json();
+    const hdr={engine:r.headers.get("X-Grass-Engine"),dead:r.headers.get("X-Grass-Dead-Pct"),
+               grass:r.headers.get("X-Grass-Grass-Pct"),tone:r.headers.get("X-Grass-Tone"),method:r.headers.get("X-Grass-Method")};
+    showResult(j.image, Object.assign({}, j.stats, {
+      engine_used: hdr.engine||j.stats.engine_used, method_applied: hdr.method||j.stats.method_applied}));
+    log("Done by the Python backend ("+(hdr.engine||j.stats.engine_used)+").");
+  }catch(err){
+    log("Backend unavailable ("+err.message+") — repairing locally in your browser instead…");
+    const out=localRepair(mode,tone,strength);
+    showResult(out.dataURL,out.stats);
+    log("Done locally. Tip: the deployed version uses the SegFormer AI backend when it is awake.");
+  }
+  $("run").disabled=false;
+};
+
+function showResult(dataURL,stats){
+  $("beforeImg").src=srcDataURL; $("afterImg").src=dataURL;
+  $("topWrap").style.clipPath="inset(0 0 0 50%)"; $("cmpRange").value=50;
+  $("download").href=dataURL;
+  $("resultCard").hidden=false; $("statsCard").hidden=false;
+  $("stEngine").textContent=stats.engine_used||"–";
+  $("stMethod").textContent=stats.method_applied||"–";
+  $("stGrass").textContent=(stats.grass_pct??"–")+"%";
+  $("stHealthy").textContent=(stats.healthy_pct??"–")+"%";
+  $("stDead").textContent=(stats.dead_pct??"–")+"%";
+  $("stTone").textContent=stats.tone_applied_hex||stats.healthy_tone_hex||"–";
+}
+
+// ---------- local JS engine (fallback, mirrors the Python logic) ----------
+function rgb2hsv(r,g,b){
+  r/=255;g/=255;b/=255; const mx=Math.max(r,g,b),mn=Math.min(r,g,b),d=mx-mn;
+  let h=0; if(d){ if(mx===r)h=((g-b)/d)%6; else if(mx===g)h=(b-r)/d+2; else h=(r-g)/d+4; h*=60; if(h<0)h+=360; }
+  return [h, mx?d/mx:0, mx];
+}
+function boxBlur(a,W,H,rad){
+  const t=new Float32Array(a.length),o=new Float32Array(a.length),n=2*rad+1;
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){let s=0;for(let k=-rad;k<=rad;k++)s+=a[y*W+Math.min(W-1,Math.max(0,x+k))];t[y*W+x]=s/n;}
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){let s=0;for(let k=-rad;k<=rad;k++)s+=t[Math.min(H-1,Math.max(0,y+k))*W+x];o[y*W+x]=s/n;}
+  return o;
+}
+function localRepair(modeIn,tone,strength){
+  const MAX=1600; let W=srcImg.naturalWidth,H=srcImg.naturalHeight;
+  const sc=Math.min(1,MAX/Math.max(W,H)); W=Math.round(W*sc); H=Math.round(H*sc);
+  const cv=$("work"); cv.width=W; cv.height=H; const cx=cv.getContext("2d",{willReadFrequently:true});
+  cx.drawImage(srcImg,0,0,W,H);
+  const px=cx.getImageData(0,0,W,H).data, N=W*H;
+  const healthy=new Uint8Array(N), dead=new Uint8Array(N), Y=new Float32Array(N);
+  const med=[0,0,0]; let hn=0,dn=0,gn=0; const deadTone=[0,0,0];
+  for(let i=0;i<N;i++){
+    const r=px[4*i],g=px[4*i+1],b=px[4*i+2], [h,s,v]=rgb2hsv(r,g,b);
+    Y[i]=0.299*r+0.587*g+0.114*b;
+    const he=(g>r+5&&g>=b+8&&h>65&&h<175&&s>0.18)?1:0;
+    let de=0;
+    if(!he){ de=((r>=g-5&&g>b+10&&h>22&&h<68&&s>0.12&&s<0.75&&v>0.25)||
+                (r>b+25&&g>b+15&&h>=20&&h<70&&v>0.45&&r>=g-12)||
+                (r>b+18&&g>b+8&&h>=15&&h<78&&v>0.5&&s<0.35&&r>g-18))?1:0; }
+    healthy[i]=he; dead[i]=de;
+    if(he){hn++;med[0]+=r;med[1]+=g;med[2]+=b;}
+    if(de){dn++;deadTone[0]+=r;deadTone[1]+=g;deadTone[2]+=b;}
+    if(he||de)gn++;
+  }
+  const matched=hn>50?med.map(x=>x/hn):[90,124,56];
+  // tone
+  let target=matched;
+  if(tone==="match") target=matched;
+  else if(tone.startsWith("#")) target=[1,3,5].map(i=>parseInt(tone.substr(i,2),16));
+  else if(PRESETS[tone]) target=PRESETS[tone];
+  const hex=c=>"#"+c.map(x=>Math.round(Math.max(0,Math.min(255,x))).toString(16).padStart(2,"0")).join("").toUpperCase();
+  let mode=modeIn; if(mode==="auto") mode=(dn/N*100>=2)?"repair":"recolor";
+  const out=new Float32Array(N*3);
+  const Yb=boxBlur(Y,W,H,8);
+  if(mode==="recolor"){
+    let gs=[]; for(let i=0;i<N;i++) if(healthy[i]||dead[i]) gs.push(Yb[i]);
+    gs.sort((a,b)=>a-b); const medY=gs.length?gs[gs.length>>1]:120;
+    for(let i=0;i<N;i++){
+      const a=(healthy[i]||dead[i])?1:0, ratio=Math.min(1.45,Math.max(0.55,Yb[i]/Math.max(medY,1)));
+      for(let c=0;c<3;c++){ const base=target[c]*ratio;
+        out[3*i+c]=px[4*i+c]*(1-a)+base*a; }
+    }
+  }else{
+    // alpha from dead mask, feathered
+    let alpha=boxBlur(Float32Array.from(dead),W,H,2);
+    const fill=new Float32Array(N*3);
+    for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+      const i=y*W+x; let done=false;
+      const cand=[[W-1-x,y],[x,H-1-y],[W-1-x,H-1-y]];
+      for(const [sx,sy] of cand){ const j=sy*W+sx;
+        if(!dead[j]){ fill[3*i]=px[4*j];fill[3*i+1]=px[4*j+1];fill[3*i+2]=px[4*j+2]; done=true; break; } }
+      if(!done){ const s=Math.min(1.25,Math.max(0.6,Y[i]/150));
+        fill[3*i]=target[0]*0.95*s; fill[3*i+1]=target[1]*0.95*s; fill[3*i+2]=target[2]*0.95*s; }
+    }
+    const FL=new Float32Array(N); for(let i=0;i<N;i++) FL[i]=0.299*fill[3*i]+0.587*fill[3*i+1]+0.114*fill[3*i+2];
+    const Fb=boxBlur(FL,W,H,8);
+    for(let i=0;i<N;i++){
+      let a=Math.min(1,Math.max(0,(alpha[i]-0.2)/0.6)); if(dead[i]) a=Math.max(a,0.95*dead[i]);
+      const adj=Math.min(1.14,Math.max(0.86,(Yb[i]+30)/(Fb[i]+30)));
+      for(let c=0;c<3;c++) out[3*i+c]=px[4*i+c]*(1-a)+Math.min(255,fill[3*i+c]*adj)*a;
+    }
+  }
+  const img=cx.createImageData(W,H);
+  for(let i=0;i<N;i++)for(let c=0;c<3;c++)
+    img.data[4*i+c]=Math.max(0,Math.min(255, px[4*i+c]*(1-strength)+out[3*i+c]*strength ));
+  for(let i=0;i<N;i++) img.data[4*i+3]=255;
+  cx.putImageData(img,0,0);
+  return { dataURL: cv.toDataURL("image/png"),
+    stats:{ engine_used:"local-js", method_applied: mode==="recolor"?"recolor":"dead-patch-repair",
+      grass_pct:+(gn/N*100).toFixed(1), healthy_pct:+(hn/N*100).toFixed(1),
+      dead_pct:+(dn/N*100).toFixed(1), healthy_tone_hex:hex(matched), tone_applied_hex:hex(target) } };
+}
+</script>
+</body>
+</html>
