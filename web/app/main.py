@@ -21,6 +21,7 @@ try:
         handle_analyze,
         handle_repair,
         handle_repair_ai,
+        handle_repair_hf,
         health_payload,
     )
 except ImportError:  # running inside the package directory directly
@@ -28,6 +29,7 @@ except ImportError:  # running inside the package directory directly
         handle_analyze,
         handle_repair,
         handle_repair_ai,
+        handle_repair_hf,
         health_payload,
     )
 
@@ -92,6 +94,16 @@ async def repair(request: Request):
 async def repair_ai(request: Request):
     try:
         payload, headers = handle_repair_ai(await request.body())
+        return JSONResponse(content=payload, headers=headers)
+    except Exception as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+
+
+@app.post("/api/repair-hf")
+@app.post("/repair-hf")
+async def repair_hf(request: Request):
+    try:
+        payload, headers = handle_repair_hf(await request.body())
         return JSONResponse(content=payload, headers=headers)
     except Exception as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})

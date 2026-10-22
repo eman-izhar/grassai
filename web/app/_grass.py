@@ -196,42 +196,65 @@ def segformer_api_mask(rgb: np.ndarray, token: str | None = None, opener=None):
     """
     Call the HF Inference API for SegFormer segmentation.
 
-    Returns (lawn_mask_bool, info). Raises RuntimeError on any failure
-    so the caller can fall back to the colour engine. ``opener`` is
-    injectable for tests (defaults to urllib.request.urlopen).
-    The token is used only in the Authorization header - never logged.
+    Returns (lawn_mask_bool, info). Raises RuntimeError with the real
+    HTTP detail on any failure so the caller can fall back to the colour
+    engine. ``opener`` is injectable for tests. The token is used only
+    in the Authorization header - never logged.
     """
     token = token if token is not None else os.environ.get("HF_TOKEN")
     if not token:
         raise RuntimeError("HF_TOKEN not set")
     body = png_bytes(rgb)
-    req = urllib.request.Request(
+    urls = [
         HF_API_URL,
-        data=body,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "image/png",
-        },
-    )
+        "https://api-inference.huggingface.co/models/" + MODEL_ID,
+    ]
     open_fn = opener or urllib.request.urlopen
-    try:
-        with open_fn(req, timeout=HF_TIMEOUT_S) as resp:
-            status = getattr(resp, "status", 200)
-            raw = resp.read()
-    except Exception as exc:  # timeout / DNS / HTTPError -> caller falls back
-        raise RuntimeError(f"HF API request failed: {type(exc).__name__}")
-    if status != 200:
-        raise RuntimeError(f"HF API HTTP {status}")
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        raise RuntimeError(f"HF API bad JSON: {exc}")
-    mask = parse_hf_segments(payload, rgb.shape[:2])
-    if mask is None:
-        raise RuntimeError("HF API payload had no usable grass segments")
-    labels = [str(s.get("label")) for s in payload if isinstance(s, dict)]
-    return mask, {"engine_used": "segformer-api", "model_id": MODEL_ID, "labels": labels}
+    last_err: Exception | None = None
+    for url in urls:
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "image/png",
+            },
+        )
+        try:
+            with open_fn(req, timeout=HF_TIMEOUT_S) as resp:
+                status = getattr(resp, "status", 200)
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:200]
+            except Exception:
+                pass
+            last_err = RuntimeError(
+                "HF API HTTP %s at %s: %s" % (exc.code, url.split("/")[2], detail)
+            )
+            continue
+        except Exception as exc:
+            last_err = RuntimeError(
+                "HF API request failed at %s: %s" % (url.split("/")[2], type(exc).__name__)
+            )
+            continue
+        if status != 200:
+            last_err = RuntimeError("HF API HTTP %s at %s" % (status, url.split("/")[2]))
+            continue
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            last_err = RuntimeError(f"HF API bad JSON: {exc}")
+            continue
+        mask = parse_hf_segments(payload, rgb.shape[:2])
+        if mask is None:
+            last_err = RuntimeError("HF API payload had no usable grass segments")
+            continue
+        labels = [str(x.get("label")) for x in payload if isinstance(x, dict)]
+        return mask, {"engine_used": "segformer-api", "model_id": MODEL_ID, "labels": labels}
+    raise RuntimeError(str(last_err) if last_err else "HF API failed")
 
 
 # ------------------------------------------------------------------ analyze
@@ -555,6 +578,102 @@ def handle_repair_ai(body: bytes) -> tuple[dict, dict]:
         "nano-banana-pro" if "pro" in model_used else "nano-banana-flash"
     )
     stats["method_applied"] = "ai-edit"
+    stats["model_id"] = model_used
+    payload = {"image": image_url, "stats": stats}
+    return payload, grass_headers(stats)
+
+
+# ------------------------------------------------- free AI edit (HF, beta)
+HF_EDIT_MODEL = "timbrooks/instruct-pix2pix"
+HF_EDIT_HOSTS = [
+    "https://router.huggingface.co/hf-inference/models/",
+    "https://api-inference.huggingface.co/models/",
+]
+HF_EDIT_TIMEOUT_S = 55
+HF_EDIT_PROMPTS = {
+    "match": "make the dead brown dry grass lush green and healthy",
+    "emerald": "make the dead brown dry grass rich emerald green and healthy",
+    "deep-forest": "make the dead brown dry grass deep forest green and healthy",
+    "kentucky-blue": "make the dead brown dry grass blue-green and healthy",
+    "golden-dry": "make the dry grass a healthy warm golden green",
+    "lush": "make the dead brown dry grass lush vivid green and healthy",
+}
+
+
+def hf_edit_image(raw: bytes, tone="match", token: str | None = None,
+                  opener=None) -> tuple[str, str]:
+    """Free generative edit via HF Inference (InstructPix2Pix).
+
+    Returns (image data URL, model id). Raises RuntimeError carrying the
+    provider's own message on failure.
+    """
+    token = token if token is not None else os.environ.get("HF_TOKEN")
+    if not token:
+        raise RuntimeError("HF_TOKEN is not set on the server.")
+    im = Image.open(io.BytesIO(raw)).convert("RGB")
+    if max(im.size) > 768:
+        im.thumbnail((768, 768), Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode()
+    if isinstance(tone, str) and tone.startswith("#"):
+        prompt = "make the dead brown dry grass green with tone " + tone
+    else:
+        prompt = HF_EDIT_PROMPTS.get(str(tone), HF_EDIT_PROMPTS["match"])
+    body = json.dumps({
+        "inputs": img_b64,
+        "parameters": {
+            "prompt": prompt,
+            "num_inference_steps": 25,
+            "guidance_scale": 7.5,
+            "image_guidance_scale": 1.25,
+        },
+    }).encode("utf-8")
+    open_fn = opener or urllib.request.urlopen
+    errors = []
+    for host in HF_EDIT_HOSTS:
+        url = host + HF_EDIT_MODEL
+        req = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with open_fn(req, timeout=HF_EDIT_TIMEOUT_S) as resp:
+                data = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:220]
+            except Exception:
+                pass
+            errors.append("HTTP %s at %s: %s" % (exc.code, host.split("/")[2], detail))
+            continue
+        except Exception as exc:
+            errors.append("%s at %s" % (type(exc).__name__, host.split("/")[2]))
+            continue
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return "data:image/png;base64," + base64.b64encode(data).decode(), HF_EDIT_MODEL
+        if data[:2] == b"\xff\xd8":
+            return "data:image/jpeg;base64," + base64.b64encode(data).decode(), HF_EDIT_MODEL
+        try:
+            err = json.loads(data.decode("utf-8"))
+            errors.append("at %s: %s" % (host.split("/")[2], str(err)[:220]))
+        except Exception:
+            errors.append("unexpected response at %s" % host.split("/")[2])
+    raise RuntimeError("HF free AI edit failed - " + " | ".join(errors))
+
+
+def handle_repair_hf(body: bytes) -> tuple[dict, dict]:
+    req = json.loads(body.decode("utf-8"))
+    raw = decode_image_field(req["image"])
+    rgb = load_rgb(raw)
+    stats = dict(analyze(rgb, use_api=False)["stats"])
+    image_url, model_used = hf_edit_image(raw, tone=req.get("tone", "match"))
+    stats["engine_used"] = "hf-instruct-pix2pix"
+    stats["method_applied"] = "ai-edit-free"
     stats["model_id"] = model_used
     payload = {"image": image_url, "stats": stats}
     return payload, grass_headers(stats)
