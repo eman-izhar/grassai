@@ -740,7 +740,7 @@ def _repair_full_v1(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
             "grass_mask": lawn, "dead": dead_in}
 
 
-def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
+def _repair_full_v2(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
                 tone="match", strength: float = 1.0) -> dict:
     """
     FULL LAWN replacement v2 - built for a SMOOTH, EVEN result:
@@ -874,6 +874,101 @@ def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
     }
     return {"image": np.clip(out, 0, 255).astype(np.uint8), "stats": stats,
             "grass_mask": lawn, "dead": dead_in}
+
+
+def _full_recolour(rgb, lawn, tone, strength, engine):
+    """
+    Photo-true recolour for lawns with (almost) no living grass to
+    copy: nothing is pasted in. The new lawn colour is the target
+    green; the LIGHT comes from the photo itself - fine local contrast
+    (blades, mowing bands, shadow edges) at full strength, broad
+    brightness (tree shade, sun falloff) compressed onto the green's
+    own level, so a bright straw lawn never forces neon green.
+    """
+    masks = colour_masks(rgb)
+    strict_healthy = masks["healthy"] & lawn
+    if int(strict_healthy.sum()) >= 50:
+        med = np.median(rgb[strict_healthy], axis=0)
+        # scarce green usually hides in shade (dark, grey) - for a
+        # "match" tone prefer the SUNLIT healthy blades as reference
+        frac_h = float(strict_healthy.sum()) / max(float(lawn.sum()), 1.0)
+        if frac_h < 0.10 and str(tone).lower() in ("match", "auto", "match-photo"):
+            Yh = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2])[strict_healthy]
+            thr = float(np.percentile(Yh, 60))
+            sunlit = np.zeros_like(strict_healthy)
+            ys, xs = np.where(strict_healthy)
+            keep = Yh >= thr
+            sunlit[ys[keep], xs[keep]] = True
+            if int(sunlit.sum()) >= 30:
+                med = np.median(rgb[sunlit], axis=0)
+    elif int(lawn.sum()) >= 50:
+        med = np.median(rgb[lawn], axis=0)
+    else:
+        med = np.array([90.0, 124.0, 56.0])
+    target = parse_tone(tone, med)
+    toneY = float(0.299 * target[0] + 0.587 * target[1] + 0.114 * target[2])
+    Y = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    Yu8 = np.clip(Y, 0, 255).astype(np.uint8)
+    Ysmall = np.asarray(
+        Image.fromarray(Yu8).filter(ImageFilter.GaussianBlur(15))
+    ).astype(np.float32)
+    detail = np.clip(Y / np.maximum(Ysmall, 1.0), 0.55, 1.7)
+    BR = max(30, rgb.shape[1] // 10)
+    Ybig = np.asarray(
+        Image.fromarray(Yu8).filter(ImageFilter.GaussianBlur(BR))
+    ).astype(np.float32)
+    medY = float(np.median(Y[lawn])) if int(lawn.sum()) > 50 else 140.0
+    large = np.clip(Ybig / max(medY, 1.0), 0.45, 1.9)
+    large_c = large ** 0.45
+    newY = toneY * large_c * detail
+    base = np.clip(target[None, None, :] * (newY / max(toneY, 1.0))[..., None], 0, 255)
+    hard, alpha = _clean_mask(lawn)
+    out = rgb * (1 - alpha[..., None]) + base * alpha[..., None]
+    if strength < 1.0:
+        out = rgb * (1 - strength) + out * strength
+    dead_in = lawn & masks["dead"]
+    stats = {
+        "width": int(rgb.shape[1]),
+        "height": int(rgb.shape[0]),
+        "grass_pct": round(float(lawn.mean() * 100), 1),
+        "healthy_pct": round(float(strict_healthy.mean() * 100), 1),
+        "dead_pct": round(float(dead_in.mean() * 100), 1),
+        "healthy_tone_hex": _hex(med),
+        "healthy_tone_rgb": [int(round(float(c))) for c in med],
+        "dead_tone_hex": None,
+        "engine_used": engine,
+        "segmentation": {"source": "browser-segformer", "model_id": MODEL_ID},
+        "method_applied": "full-lawn-recolour-v3",
+        "tone_applied_hex": _hex(target),
+        "strength": strength,
+        "leftover_px": 0,
+    }
+    return {"image": np.clip(out, 0, 255).astype(np.uint8), "stats": stats,
+            "grass_mask": lawn, "dead": dead_in}
+
+
+def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
+                tone="match", strength: float = 1.0) -> dict:
+    """
+    Full Lawn router: if the lawn still has living grass to copy from,
+    use the smooth texture replacement (v2). If the lawn is (almost)
+    entirely dead - nothing real to copy - use the photo-true recolour
+    (v3), which keeps the photo's own shadows and blade detail.
+    """
+    rgb_f = rgb.astype(np.float32)
+    masks = colour_masks(rgb_f)
+    engine = "full-lawn-ai"
+    if lawn_mask is None:
+        lawn = masks["grass_mask"]
+        engine = "full-lawn-colourmask"
+    else:
+        lawn = lawn_mask.astype(bool)
+    h, sat, v = _hsv(rgb_f)
+    R, G, B = rgb_f[..., 0], rgb_f[..., 1], rgb_f[..., 2]
+    healthy_frac = float((masks["healthy"] & lawn).sum()) / max(float(lawn.sum()), 1.0)
+    if healthy_frac < 0.10:
+        return _full_recolour(rgb_f, lawn, tone, strength, engine)
+    return _repair_full_v2(rgb, lawn_mask, tone=tone, strength=strength)
 
 
 # ------------------------------------------------------------------ HTTP plumbing (shared by handlers)
