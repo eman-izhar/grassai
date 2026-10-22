@@ -653,6 +653,92 @@ def repair_v2(rgb: np.ndarray, lawn_mask: np.ndarray, tone="match",
             "grass_mask": lawn, "dead": target_area}
 
 
+def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
+                tone="match", strength: float = 1.0) -> dict:
+    """
+    FULL LAWN replacement: detect the whole lawn (AI mask when given,
+    else the colour engine's grass mask) and re-lay ALL of it with
+    fresh grass texture synthesised from the photo's own healthiest
+    grass - not just the dead patches. The scene's light and shade are
+    transferred onto the new lawn so it still sits in the photo.
+    """
+    rgb = rgb.astype(np.float32)
+    masks = colour_masks(rgb)
+    engine = "full-lawn-ai"
+    if lawn_mask is None:
+        lawn = masks["grass_mask"]
+        engine = "full-lawn-colourmask"
+    else:
+        lawn = lawn_mask.astype(bool)
+    h, sat, v = _hsv(rgb)
+    R, G, B = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    strict_healthy = masks["healthy"] & lawn
+    donor = lawn & (h > 32) & (h < 175) & (sat > 0.07) & (G >= R - 10) \
+        & (G >= B - 4) & (v > 0.15) & (v < 0.97)
+    if int(donor.sum()) < 200:
+        donor = masks["healthy"]
+    if int(strict_healthy.sum()) >= 200:
+        med = np.median(rgb[strict_healthy], axis=0)
+    elif int(donor.sum()) >= 50:
+        med = np.median(rgb[donor], axis=0)
+    else:
+        med = np.array([90.0, 124.0, 56.0])
+    target_tone = parse_tone(tone, med)
+    if str(tone).lower() in ("match", "auto", "match-photo") and int(donor.sum()) >= 50:
+        don_med_all = np.median(rgb[donor], axis=0)
+        target_tone = target_tone * 0.62 + don_med_all * 0.38
+        don_lum = float(0.299 * don_med_all[0] + 0.587 * don_med_all[1] + 0.114 * don_med_all[2])
+        t_lum = float(0.299 * target_tone[0] + 0.587 * target_tone[1] + 0.114 * target_tone[2])
+        if don_lum > 1.0 and t_lum > don_lum * 1.05:
+            target_tone = target_tone * (don_lum * 1.05 / t_lum)
+    lum = float(0.299 * target_tone[0] + 0.587 * target_tone[1] + 0.114 * target_tone[2])
+    mx, mn = float(target_tone.max()), float(target_tone.min())
+    if lum > 1.0 and (mx - mn) / lum > 0.85:
+        target_tone = target_tone * 0.82 + lum * 0.18
+
+    fill, leftover = _block_fill(rgb, donor, lawn, target_tone)
+
+    # luminance transfer: keep the scene's light/shade on the new lawn
+    Y = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    Yblur = np.asarray(
+        Image.fromarray(Y.astype(np.uint8)).filter(ImageFilter.GaussianBlur(24))
+    ).astype(np.float32)
+    F_L = 0.299 * fill[..., 0] + 0.587 * fill[..., 1] + 0.114 * fill[..., 2]
+    Fblur = np.asarray(
+        Image.fromarray(np.clip(F_L, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(24))
+    ).astype(np.float32)
+    adj = np.clip((Yblur + 30) / (Fblur + 30), 0.80, 1.25)
+    adj = np.clip(adj * 0.92, 0.72, 1.20)
+    fill = np.clip(fill * adj[..., None], 0, 255)
+
+    hard, alpha = _clean_mask(lawn)
+    out = rgb * (1 - alpha[..., None]) + fill * alpha[..., None]
+    grain = _grain_field(rgb, donor)
+    out = np.clip(out + grain * (alpha * 0.95)[..., None], 0, 255)
+    if strength < 1.0:
+        out = rgb * (1 - strength) + out * strength
+    dead_in = lawn & masks["dead"]
+    stats = {
+        "width": int(rgb.shape[1]),
+        "height": int(rgb.shape[0]),
+        "grass_pct": round(float(lawn.mean() * 100), 1),
+        "healthy_pct": round(float(strict_healthy.mean() * 100), 1),
+        "dead_pct": round(float(dead_in.mean() * 100), 1),
+        "healthy_tone_hex": _hex(med),
+        "healthy_tone_rgb": [int(round(float(c))) for c in med],
+        "dead_tone_hex": None,
+        "engine_used": engine,
+        "segmentation": {"source": "browser-segformer" if lawn_mask is not None else "colour",
+                         "model_id": MODEL_ID},
+        "method_applied": "full-lawn-replacement",
+        "tone_applied_hex": _hex(target_tone),
+        "strength": strength,
+        "leftover_px": leftover,
+    }
+    return {"image": np.clip(out, 0, 255).astype(np.uint8), "stats": stats,
+            "grass_mask": lawn, "dead": dead_in}
+
+
 # ------------------------------------------------------------------ HTTP plumbing (shared by handlers)
 def health_payload() -> dict:
     return {
@@ -714,7 +800,11 @@ def handle_repair(body: bytes) -> tuple[dict, dict]:
                 lawn = cand
         except Exception:
             lawn = None
-    if lawn is not None:
+    if str(req.get("mode", "")).lower() == "full":
+        result = repair_full(
+            rgb, lawn, tone=req.get("tone", "match"), strength=strength
+        )
+    elif lawn is not None:
         result = repair_v2(
             rgb, lawn, tone=req.get("tone", "match"), strength=strength
         )

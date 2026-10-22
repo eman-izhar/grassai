@@ -51,6 +51,7 @@
       <div><label>Mode</label>
         <select id="mode">
           <option value="ai-own" selected>🧠 Our AI — SegFormer in your browser (free)</option>
+          <option value="full-lawn">🌱 Full Lawn — change ALL grass (AI)</option>
           <option value="ai">✨ AI Realistic — Nano Banana Pro</option>
           <option value="ai-free">AI Free — HF Instruct (beta)</option>
           <option value="auto">Auto (AI API → local fallback)</option>
@@ -152,7 +153,7 @@ $("run").onclick=async()=>{
   const aiUrl = mode==="ai" ? "/api/repair-ai" : "/api/repair-hf";
   const aiName = mode==="ai" ? "AI Realistic" : "AI Free";
   let lawnMask=null;
-  if(mode==="ai-own"){
+  if(mode==="ai-own"||mode==="full-lawn"){
     log("🧠 Our AI is studying your photo… (the first time, it downloads a small AI brain, ~5 MB)");
     try{ lawnMask=await window.__aiLawnMask(srcDataURL); }catch(_){ lawnMask=null; }
     log(lawnMask ? "🧠 Lawn found by AI — repairing only the lawn, house stays untouched…"
@@ -162,9 +163,10 @@ $("run").onclick=async()=>{
     log(mode==="ai" ? "Asking Nano Banana Pro to re-imagine the lawn… (can take ~20–40s)"
         : mode==="ai-free" ? "Asking the free HF AI to edit the lawn… (can take ~30–60s)"
         : mode==="ai-own" ? "Repairing with AI guidance…"
+        : mode==="full-lawn" ? "Re-laying the whole lawn with fresh grass…"
         : "Asking the AI backend…");
     const r=await fetch(isAI?aiUrl:"/api/repair",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({image:srcDataURL,mode,tone,strength,...(lawnMask?{lawn_mask:lawnMask}:{})})});
+      body:JSON.stringify({image:srcDataURL,mode:(mode==="full-lawn"?"full":mode),tone,strength,...(lawnMask?{lawn_mask:lawnMask}:{})})});
     if(!r.ok){ let msg="API "+r.status; try{ const ej=await r.json(); if(ej&&ej.error) msg=ej.error; }catch(_){ } throw new Error(msg); }
     const j=await r.json();
     const hdr={engine:r.headers.get("X-Grass-Engine"),dead:r.headers.get("X-Grass-Dead-Pct"),
@@ -174,11 +176,12 @@ $("run").onclick=async()=>{
     log(mode==="ai" ? "Done — edited by Nano Banana Pro ✨"
         : mode==="ai-free" ? "Done — edited by the free HF AI"
         : mode==="ai-own" ? "Done — 🧠 Our AI found the lawn, the repair engine restored it."
+        : mode==="full-lawn" ? "Done — 🌱 Whole lawn changed to fresh green grass."
         : "Done by the Python backend ("+(hdr.engine||j.stats.engine_used)+").");
   }catch(err){
     log(isAI ? (aiName+" unavailable: "+err.message+" — repairing locally instead…")
              : ("Backend unavailable ("+err.message+") — repairing locally in your browser instead…"));
-    const out=localRepair(isAI||mode==="ai-own"?"repair":mode,tone,strength);
+    const out=localRepair(isAI||mode==="ai-own"?"repair":mode==="full-lawn"?"recolor":mode,tone,strength);
     showResult(out.dataURL,out.stats);
     log("Done locally. Tip: the deployed version uses the SegFormer AI backend when it is awake.");
   }
