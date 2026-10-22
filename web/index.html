@@ -293,6 +293,10 @@ function localRepair(modeIn,tone,strength){
       segPromise = (async () => {
         const mod = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.3.3/dist/transformers.min.js");
         mod.env.allowLocalModels = false;
+        // Phones (esp. iOS Safari) have tight memory and no
+        // SharedArrayBuffer - keep the WASM runtime single-threaded.
+        try{ mod.env.backends.onnx.wasm.numThreads = 1; }catch(_){}
+        try{ mod.env.backends.onnx.wasm.proxy = false; }catch(_){}
         return await mod.pipeline("image-segmentation",
           "Xenova/segformer-b0-finetuned-ade-512-512", { dtype: "q8" });
       })();
@@ -302,10 +306,17 @@ function localRepair(modeIn,tone,strength){
   window.__aiLawnMask = async function(imageSrc){
     try{
       const seg = await getSegmenter();
-      const out = await seg(imageSrc);
-      const KEEP = ["grass", "earth", "field", "land"];
       const probe = new Image();
       await new Promise((res, rej)=>{ probe.onload=res; probe.onerror=rej; probe.src=imageSrc; });
+      // Feed the AI a small copy (it resizes to 512 internally anyway).
+      // A full-size phone photo in WASM memory crashes iOS Safari tabs.
+      const asc = Math.min(1, 1024 / probe.naturalWidth);
+      const ac = document.createElement("canvas");
+      ac.width = Math.max(2, Math.round(probe.naturalWidth * asc));
+      ac.height = Math.max(2, Math.round(probe.naturalHeight * asc));
+      ac.getContext("2d").drawImage(probe, 0, 0, ac.width, ac.height);
+      const out = await seg(ac.toDataURL("image/jpeg", 0.85));
+      const KEEP = ["grass", "earth", "field", "land"];
       const scale = Math.min(1, 1280 / probe.naturalWidth);
       const tw = Math.max(2, Math.round(probe.naturalWidth * scale));
       const th = Math.max(2, Math.round(probe.naturalHeight * scale));
