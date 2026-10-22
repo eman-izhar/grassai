@@ -434,7 +434,7 @@ def _mirror_fill(rgb, donor, target_area, alpha, target_tone):
     return fill, covered, leftover
 
 
-def _block_fill(rgb, donor, target_area, target_tone):
+def _block_fill(rgb, donor, target_area, target_tone, big_blur=False):
     """
     Block texture synthesis with per-block colour transfer: for big
     bare areas (where flip-donors run out), copy real grass blocks from
@@ -443,8 +443,9 @@ def _block_fill(rgb, donor, target_area, target_tone):
     Returns (fill, leftover_px).
     """
     Ymap = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    _br = max(24, rgb.shape[1] // 12) if big_blur else 24
     YblurD = np.asarray(
-        Image.fromarray(Ymap.astype(np.uint8)).filter(ImageFilter.GaussianBlur(24))
+        Image.fromarray(Ymap.astype(np.uint8)).filter(ImageFilter.GaussianBlur(_br))
     ).astype(np.float32)
     medY_donor = float(np.median(Ymap[donor])) if int(donor.sum()) > 50 else 120.0
     ratioD = np.clip(YblurD / max(medY_donor, 1.0), 0.72, 1.28)
@@ -653,7 +654,7 @@ def repair_v2(rgb: np.ndarray, lawn_mask: np.ndarray, tone="match",
             "grass_mask": lawn, "dead": target_area}
 
 
-def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
+def _repair_full_v1(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
                 tone="match", strength: float = 1.0) -> dict:
     """
     FULL LAWN replacement: detect the whole lawn (AI mask when given,
@@ -731,6 +732,142 @@ def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
         "segmentation": {"source": "browser-segformer" if lawn_mask is not None else "colour",
                          "model_id": MODEL_ID},
         "method_applied": "full-lawn-replacement",
+        "tone_applied_hex": _hex(target_tone),
+        "strength": strength,
+        "leftover_px": leftover,
+    }
+    return {"image": np.clip(out, 0, 255).astype(np.uint8), "stats": stats,
+            "grass_mask": lawn, "dead": dead_in}
+
+
+def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
+                tone="match", strength: float = 1.0) -> dict:
+    """
+    FULL LAWN replacement v2 - built for a SMOOTH, EVEN result:
+    the whole lawn is re-laid from the photo's own healthiest grass,
+    the colour is unified across the lawn (patch-scale mottling from
+    the old lawn is blurred away; only broad sun/shade survives), and
+    the blade texture is applied as luminance-only grain tiled with
+    feathered overlaps, so there are no colour speckles or seams.
+    """
+    rgb = rgb.astype(np.float32)
+    masks = colour_masks(rgb)
+    engine = "full-lawn-ai"
+    if lawn_mask is None:
+        lawn = masks["grass_mask"]
+        engine = "full-lawn-colourmask"
+    else:
+        lawn = lawn_mask.astype(bool)
+    h, sat, v = _hsv(rgb)
+    R, G, B = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    strict_healthy = masks["healthy"] & lawn
+    donor = lawn & (h > 32) & (h < 175) & (sat > 0.07) & (G >= R - 10) \
+        & (G >= B - 4) & (v > 0.15) & (v < 0.97)
+    if int(donor.sum()) < 200:
+        donor = masks["healthy"]
+    if int(strict_healthy.sum()) >= 200:
+        med = np.median(rgb[strict_healthy], axis=0)
+    elif int(donor.sum()) >= 50:
+        med = np.median(rgb[donor], axis=0)
+    else:
+        med = np.array([90.0, 124.0, 56.0])
+    target_tone = parse_tone(tone, med)
+    if str(tone).lower() in ("match", "auto", "match-photo") and int(donor.sum()) >= 50:
+        # lean mostly on the HEALTHY grass colour (fresh green), only a
+        # touch of the lawn's average so it still belongs to the photo
+        don_med_all = np.median(rgb[donor], axis=0)
+        target_tone = med * 0.8 + don_med_all * 0.2 if np.array_equal(target_tone, parse_tone(tone, med)) else target_tone
+        don_lum = float(0.299 * don_med_all[0] + 0.587 * don_med_all[1] + 0.114 * don_med_all[2])
+        t_lum = float(0.299 * target_tone[0] + 0.587 * target_tone[1] + 0.114 * target_tone[2])
+        if don_lum > 1.0 and t_lum > don_lum * 1.12:
+            target_tone = target_tone * (don_lum * 1.12 / t_lum)
+    lum = float(0.299 * target_tone[0] + 0.587 * target_tone[1] + 0.114 * target_tone[2])
+    mx, mn = float(target_tone.max()), float(target_tone.min())
+    if lum > 1.0 and (mx - mn) / lum > 0.85:
+        target_tone = target_tone * 0.82 + lum * 0.18
+
+    fill, leftover = _block_fill(rgb, donor, lawn, target_tone, big_blur=True)
+
+    # luminance transfer with a WIDE blur: broad sun/shade only, the
+    # old lawn's patch-by-patch brightness no longer leaks through
+    BR = max(24, rgb.shape[1] // 12)
+    Y = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    Yblur = np.asarray(
+        Image.fromarray(Y.astype(np.uint8)).filter(ImageFilter.GaussianBlur(BR))
+    ).astype(np.float32)
+    F_L = 0.299 * fill[..., 0] + 0.587 * fill[..., 1] + 0.114 * fill[..., 2]
+    Fblur = np.asarray(
+        Image.fromarray(np.clip(F_L, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(BR))
+    ).astype(np.float32)
+    adj = np.clip((Yblur + 30) / (Fblur + 30), 0.82, 1.22)
+    adj = np.clip(adj * 0.94, 0.74, 1.18)
+    fill = np.clip(fill * adj[..., None], 0, 255)
+
+    hard, alpha = _clean_mask(lawn)
+    out = rgb * (1 - alpha[..., None]) + fill * alpha[..., None]
+
+    # ---- colour uniformity: blur the CHROMA hard inside the lawn so
+    # the colour is the same all over; texture lives in Y and survives
+    Yo = 0.299 * out[..., 0] + 0.587 * out[..., 1] + 0.114 * out[..., 2]
+    chroma = out - Yo[..., None]
+    chroma_blur = np.stack([
+        np.asarray(Image.fromarray(
+            np.clip(chroma[..., c] + 128, 0, 255).astype(np.uint8)
+        ).filter(ImageFilter.GaussianBlur(36))).astype(np.float32) - 128.0
+        for c in range(3)
+    ], axis=-1)
+    chroma_new = chroma * 0.18 + chroma_blur * 0.82
+    unified = np.clip(Yo[..., None] + chroma_new, 0, 255)
+    out = np.where((alpha > 0.5)[..., None], unified, out)
+
+    # ---- smooth blade grain: luminance-only, feathered tile overlaps
+    blur_all = np.asarray(
+        Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).filter(
+            ImageFilter.GaussianBlur(3))
+    ).astype(np.float32)
+    Ydon = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    Ydon_b = 0.299 * blur_all[..., 0] + 0.587 * blur_all[..., 1] + 0.114 * blur_all[..., 2]
+    residY = np.where(donor, Ydon - Ydon_b, 0.0)
+    Hh, Ww = rgb.shape[:2]
+    TS, ST2 = 56, 40
+    gacc = np.zeros((Hh, Ww), dtype=np.float32)
+    gw = np.zeros((Hh, Ww), dtype=np.float32)
+    wy = np.clip(np.minimum(np.arange(TS), TS - 1 - np.arange(TS)) / 10.0, 0, 1) ** 0.5
+    win = (wy[:, None] * wy[None, :]).astype(np.float32)
+    rng = np.random.default_rng(11)
+    donor_pts = np.argwhere(donor)
+    if len(donor_pts) > 500:
+        for ty in range(0, Hh, ST2):
+            for tx in range(0, Ww, ST2):
+                hh = min(TS, Hh - ty); ww = min(TS, Ww - tx)
+                if hh <= 4 or ww <= 4:
+                    continue
+                cy, cx = donor_pts[rng.integers(0, len(donor_pts))]
+                sy = min(max(cy - TS // 2, 0), max(Hh - TS, 0))
+                sx = min(max(cx - TS // 2, 0), max(Ww - TS, 0))
+                w = win[:hh, :ww]
+                gacc[ty:ty + hh, tx:tx + ww] += residY[sy:sy + hh, sx:sx + ww] * w
+                gw[ty:ty + hh, tx:tx + ww] += w
+        grainY = np.where(gw > 0.01, gacc / np.maximum(gw, 1e-6), 0.0)
+        Yo2 = 0.299 * out[..., 0] + 0.587 * out[..., 1] + 0.114 * out[..., 2]
+        factor = np.clip(1.0 + (grainY * (alpha * 0.9)) / 110.0, 0.82, 1.20)
+        out = np.clip(out * factor[..., None], 0, 255)
+    if strength < 1.0:
+        out = rgb * (1 - strength) + out * strength
+    dead_in = lawn & masks["dead"]
+    stats = {
+        "width": int(rgb.shape[1]),
+        "height": int(rgb.shape[0]),
+        "grass_pct": round(float(lawn.mean() * 100), 1),
+        "healthy_pct": round(float(strict_healthy.mean() * 100), 1),
+        "dead_pct": round(float(dead_in.mean() * 100), 1),
+        "healthy_tone_hex": _hex(med),
+        "healthy_tone_rgb": [int(round(float(c))) for c in med],
+        "dead_tone_hex": None,
+        "engine_used": engine,
+        "segmentation": {"source": "browser-segformer" if lawn_mask is not None else "colour",
+                         "model_id": MODEL_ID},
+        "method_applied": "full-lawn-replacement-v2-smooth",
         "tone_applied_hex": _hex(target_tone),
         "strength": strength,
         "leftover_px": leftover,
