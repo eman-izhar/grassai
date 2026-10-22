@@ -366,7 +366,7 @@ def health_payload() -> dict:
         "hf_token_configured": bool(os.environ.get("HF_TOKEN")),
         "segmentation": "segformer-api when HF_TOKEN set, else colour-fallback",
         "model_id": MODEL_ID,
-        "gemini_configured": bool(os.environ.get("GEMINI_API_KEY")),
+        "gemini_configured": bool(_gemini_key()),
         "gemini_model": GEMINI_MODEL,
     }
 
@@ -412,6 +412,11 @@ def handle_repair(body: bytes) -> tuple[dict, dict]:
     return payload, grass_headers(result["stats"])
 
 
+def _gemini_key() -> str | None:
+    """Her Vercel var was first added as GEMINI_API_KY (typo) - accept both."""
+    return os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KY")
+
+
 # ------------------------------------------------------- Nano Banana Pro edit
 def _gemini_prompt(tone) -> str:
     if isinstance(tone, str) and tone.startswith("#"):
@@ -452,7 +457,7 @@ def _prepare_upload(raw: bytes) -> tuple[bytes, str]:
 def gemini_edit(raw: bytes, tone="match", api_key: str | None = None,
                 opener=None) -> str:
     """Send the photo to Nano Banana Pro; return the edited image data URL."""
-    key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY")
+    key = api_key if api_key is not None else _gemini_key()
     if not key:
         raise RuntimeError(
             "GEMINI_API_KEY is not set on the server yet - add it in the "
