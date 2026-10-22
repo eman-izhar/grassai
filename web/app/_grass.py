@@ -58,6 +58,9 @@ GEMINI_API_URL = (
     + ":generateContent"
 )
 GEMINI_TIMEOUT_S = 55  # stay inside Vercel's 60s function limit
+# If the Pro model reports quota/billing limits (HTTP 429/403), the free
+# tier of the Flash image model (the original "Nano Banana") is tried next.
+GEMINI_FALLBACK_MODEL = "gemini-2.5-flash-image"
 GEMINI_TONE_PHRASES = {
     "match": "matching the colour, density, texture, lighting and "
              "perspective of the healthy grass already in this photo",
@@ -368,6 +371,7 @@ def health_payload() -> dict:
         "model_id": MODEL_ID,
         "gemini_configured": bool(_gemini_key()),
         "gemini_model": GEMINI_MODEL,
+        "gemini_fallback_model": GEMINI_FALLBACK_MODEL,
     }
 
 
@@ -454,16 +458,16 @@ def _prepare_upload(raw: bytes) -> tuple[bytes, str]:
     return buf.getvalue(), "image/jpeg"
 
 
-def gemini_edit(raw: bytes, tone="match", api_key: str | None = None,
-                opener=None) -> str:
-    """Send the photo to Nano Banana Pro; return the edited image data URL."""
-    key = api_key if api_key is not None else _gemini_key()
-    if not key:
-        raise RuntimeError(
-            "GEMINI_API_KEY is not set on the server yet - add it in the "
-            "Vercel project settings to enable AI Realistic mode."
-        )
-    upload, mime = _prepare_upload(raw)
+def _gemini_call(model: str, upload: bytes, mime: str, tone, key: str,
+                 opener=None) -> str:
+    """One generateContent call for `model`; returns the image data URL."""
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        + model + ":generateContent"
+    )
+    gen_cfg: dict = {"responseModalities": ["IMAGE"]}
+    if "flash-image" not in model:
+        gen_cfg["imageConfig"] = {"imageSize": "2K"}
     body = {
         "contents": [{
             "parts": [
@@ -474,13 +478,10 @@ def gemini_edit(raw: bytes, tone="match", api_key: str | None = None,
                 }},
             ],
         }],
-        "generationConfig": {
-            "responseModalities": ["IMAGE"],
-            "imageConfig": {"imageSize": "2K"},
-        },
+        "generationConfig": gen_cfg,
     }
     request = urllib.request.Request(
-        GEMINI_API_URL,
+        url,
         data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json", "x-goog-api-key": key},
         method="POST",
@@ -511,14 +512,49 @@ def gemini_edit(raw: bytes, tone="match", api_key: str | None = None,
     raise RuntimeError("Gemini returned no image - please try again.")
 
 
+def gemini_edit(raw: bytes, tone="match", api_key: str | None = None,
+                opener=None) -> tuple[str, str]:
+    """Send the photo to a Gemini image model; return (data URL, model used).
+
+    Tries the configured model first (Nano Banana Pro by default); on a
+    quota/billing error (HTTP 429/403) it retries with the Flash image
+    model, whose free tier often still has image quota.
+    """
+    key = api_key if api_key is not None else _gemini_key()
+    if not key:
+        raise RuntimeError(
+            "GEMINI_API_KEY is not set on the server yet - add it in the "
+            "Vercel project settings to enable AI Realistic mode."
+        )
+    upload, mime = _prepare_upload(raw)
+    models = [GEMINI_MODEL]
+    if GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+        models.append(GEMINI_FALLBACK_MODEL)
+    last_err: Exception | None = None
+    for model in models:
+        try:
+            return _gemini_call(model, upload, mime, tone, key, opener), model
+        except RuntimeError as exc:
+            last_err = exc
+            if "HTTP 429" in str(exc) or "HTTP 403" in str(exc):
+                continue  # quota/billing on this model - try the next one
+            raise
+    raise RuntimeError(
+        "Both Gemini image models are out of quota on this API key "
+        "(Pro and Flash). Last error: %s" % (last_err,)
+    )
+
+
 def handle_repair_ai(body: bytes) -> tuple[dict, dict]:
     req = json.loads(body.decode("utf-8"))
     raw = decode_image_field(req["image"])
     rgb = load_rgb(raw)
     stats = dict(analyze(rgb, use_api=False)["stats"])
-    image_url = gemini_edit(raw, tone=req.get("tone", "match"))
-    stats["engine_used"] = "nano-banana-pro"
+    image_url, model_used = gemini_edit(raw, tone=req.get("tone", "match"))
+    stats["engine_used"] = (
+        "nano-banana-pro" if "pro" in model_used else "nano-banana-flash"
+    )
     stats["method_applied"] = "ai-edit"
-    stats["model_id"] = GEMINI_MODEL
+    stats["model_id"] = model_used
     payload = {"image": image_url, "stats": stats}
     return payload, grass_headers(stats)
