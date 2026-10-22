@@ -48,6 +48,26 @@ MODEL_ID = "nvidia/segformer-b0-finetuned-ade-512-512"
 HF_API_URL = (
     "https://router.huggingface.co/hf-inference/models/" + MODEL_ID
 )
+
+# Nano Banana Pro (Gemini 3 Pro Image) - generative, photorealistic edits.
+# Needs env GEMINI_API_KEY (her own key, set in Vercel, never via chat).
+GEMINI_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3-pro-image-preview")
+GEMINI_API_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    + GEMINI_MODEL
+    + ":generateContent"
+)
+GEMINI_TIMEOUT_S = 55  # stay inside Vercel's 60s function limit
+GEMINI_TONE_PHRASES = {
+    "match": "matching the colour, density, texture, lighting and "
+             "perspective of the healthy grass already in this photo",
+    "emerald": "in a rich emerald green, consistent with the photo's light",
+    "deep-forest": "in a deep forest green, consistent with the photo's light",
+    "kentucky-blue": "in a blue-green Kentucky bluegrass tone, consistent "
+                     "with the photo's light",
+    "golden-dry": "in a warm golden-green tone, consistent with the photo's light",
+    "lush": "in a lush, vivid green, consistent with the photo's light",
+}
 GRASS_LABEL_TOKENS = ("grass", "field", "land", "earth", "ground", "lawn")
 HF_TIMEOUT_S = 20
 MAX_DIM = 1600  # downscale very large uploads: serverless time/memory
@@ -128,8 +148,8 @@ def colour_masks(rgb: np.ndarray) -> dict:
     h, s, v = _hsv(rgb)
     healthy = (G > R + 5) & (G >= B + 8) & (h > 65) & (h < 175) & (s > 0.18)
     dead = (R >= G - 5) & (G > B + 10) & (h > 22) & (h < 68) & (s > 0.12) & (s < 0.75) & (v > 0.25) & (~healthy)
-    dead2 = (R > B + 25) & (G > B + 15) & (h >= 20) & (h < 70) & (v > 0.45) & (~healthy) & (R >= G - 12)
-    pale = (R > B + 18) & (G > B + 8) & (h >= 15) & (h < 78) & (v > 0.5) & (~healthy) & (s < 0.35) & (R > G - 18)
+    dead2 = (R > B + 25) & (G > B + 15) & (h >= 20) & (h < 70) & (v > 0.45) & (v < 0.92) & (s > 0.10) & (~healthy) & (R >= G - 12)
+    pale = (R > B + 18) & (G > B + 8) & (h >= 15) & (h < 78) & (v > 0.5) & (v < 0.92) & (~healthy) & (s < 0.35) & (R > G - 18)
     dead_all = dead | dead2 | pale
     return {"healthy": healthy, "dead": dead_all, "grass_colour": healthy | dead_all}
 
@@ -346,6 +366,8 @@ def health_payload() -> dict:
         "hf_token_configured": bool(os.environ.get("HF_TOKEN")),
         "segmentation": "segformer-api when HF_TOKEN set, else colour-fallback",
         "model_id": MODEL_ID,
+        "gemini_configured": bool(os.environ.get("GEMINI_API_KEY")),
+        "gemini_model": GEMINI_MODEL,
     }
 
 
@@ -388,3 +410,110 @@ def handle_repair(body: bytes) -> tuple[dict, dict]:
     )
     payload = {"image": data_url(png_bytes(result["image"])), "stats": result["stats"]}
     return payload, grass_headers(result["stats"])
+
+
+# ------------------------------------------------------- Nano Banana Pro edit
+def _gemini_prompt(tone) -> str:
+    if isinstance(tone, str) and tone.startswith("#"):
+        phrase = ("in the green shade " + tone +
+                  ", consistent with the photo's light")
+    else:
+        phrase = GEMINI_TONE_PHRASES.get(str(tone), GEMINI_TONE_PHRASES["match"])
+    return (
+        "Edit this photo. Replace ONLY the dead, dry, brown or patchy grass "
+        "areas with realistic, healthy green grass " + phrase + ". The new "
+        "grass must blend seamlessly with the existing lawn: same grass-blade "
+        "texture and density, the same mowing stripes if present, and the "
+        "same shadows, sunlight and perspective. Do not change anything else "
+        "in the photo - keep the house, driveway, paths, fences, trees, sky "
+        "and every other object exactly the same. Photorealistic result, "
+        "natural daylight, sharp detail, no blur, no cartoon look."
+    )
+
+
+def _prepare_upload(raw: bytes) -> tuple[bytes, str]:
+    """Return (bytes, mime) for the Gemini call, shrinking huge uploads."""
+    try:
+        im = Image.open(io.BytesIO(raw))
+        fmt = (im.format or "PNG").upper()
+    except Exception:
+        return raw, "image/png"
+    mime = "image/jpeg" if fmt in ("JPEG", "JPG") else "image/png"
+    if len(raw) <= 6_500_000:
+        return raw, mime
+    im = im.convert("RGB")
+    if max(im.size) > 2048:
+        im.thumbnail((2048, 2048), Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=90)
+    return buf.getvalue(), "image/jpeg"
+
+
+def gemini_edit(raw: bytes, tone="match", api_key: str | None = None,
+                opener=None) -> str:
+    """Send the photo to Nano Banana Pro; return the edited image data URL."""
+    key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY")
+    if not key:
+        raise RuntimeError(
+            "GEMINI_API_KEY is not set on the server yet - add it in the "
+            "Vercel project settings to enable AI Realistic mode."
+        )
+    upload, mime = _prepare_upload(raw)
+    body = {
+        "contents": [{
+            "parts": [
+                {"text": _gemini_prompt(tone)},
+                {"inlineData": {
+                    "mimeType": mime,
+                    "data": base64.b64encode(upload).decode(),
+                }},
+            ],
+        }],
+        "generationConfig": {
+            "responseModalities": ["IMAGE"],
+            "imageConfig": {"imageSize": "2K"},
+        },
+    }
+    request = urllib.request.Request(
+        GEMINI_API_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+        method="POST",
+    )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(request, timeout=GEMINI_TIMEOUT_S) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            err = json.loads(exc.read().decode("utf-8"))
+            detail = err.get("error", {}).get("message", "") or ""
+        except Exception:
+            pass
+        raise RuntimeError(
+            "Gemini API error (HTTP %s)%s"
+            % (exc.code, (": " + detail) if detail else "")
+        ) from exc
+    for cand in result.get("candidates", []):
+        for part in cand.get("content", {}).get("parts", []):
+            inline = part.get("inlineData") or part.get("inline_data") or {}
+            data = inline.get("data")
+            if data:
+                out_mime = (inline.get("mimeType") or inline.get("mime_type")
+                            or "image/png")
+                return "data:%s;base64,%s" % (out_mime, data)
+    raise RuntimeError("Gemini returned no image - please try again.")
+
+
+def handle_repair_ai(body: bytes) -> tuple[dict, dict]:
+    req = json.loads(body.decode("utf-8"))
+    raw = decode_image_field(req["image"])
+    rgb = load_rgb(raw)
+    stats = dict(analyze(rgb, use_api=False)["stats"])
+    image_url = gemini_edit(raw, tone=req.get("tone", "match"))
+    stats["engine_used"] = "nano-banana-pro"
+    stats["method_applied"] = "ai-edit"
+    stats["model_id"] = GEMINI_MODEL
+    payload = {"image": image_url, "stats": stats}
+    return payload, grass_headers(stats)

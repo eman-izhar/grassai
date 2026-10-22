@@ -50,6 +50,7 @@
     <div class="row" style="margin-top:14px">
       <div><label>Mode</label>
         <select id="mode">
+          <option value="ai">✨ AI Realistic — Nano Banana Pro</option>
           <option value="auto" selected>Auto (AI API → local fallback)</option>
           <option value="repair">Dead Patch Repair</option>
           <option value="recolor">Recolour only</option>
@@ -145,20 +146,22 @@ $("run").onclick=async()=>{
   $("run").disabled=true;
   const mode=$("mode").value, tone=$("tone").value==="custom"?$("custom").value:$("tone").value,
         strength=$("strength").value/100;
+  const isAI = mode==="ai";
   try{
-    log("Asking the AI backend…");
-    const r=await fetch("/api/repair",{method:"POST",headers:{"Content-Type":"application/json"},
+    log(isAI ? "Asking Nano Banana Pro to re-imagine the lawn… (can take ~20–40s)" : "Asking the AI backend…");
+    const r=await fetch(isAI?"/api/repair-ai":"/api/repair",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({image:srcDataURL,mode,tone,strength})});
-    if(!r.ok) throw new Error("API "+r.status);
+    if(!r.ok){ let msg="API "+r.status; try{ const ej=await r.json(); if(ej&&ej.error) msg=ej.error; }catch(_){ } throw new Error(msg); }
     const j=await r.json();
     const hdr={engine:r.headers.get("X-Grass-Engine"),dead:r.headers.get("X-Grass-Dead-Pct"),
                grass:r.headers.get("X-Grass-Grass-Pct"),tone:r.headers.get("X-Grass-Tone"),method:r.headers.get("X-Grass-Method")};
     showResult(j.image, Object.assign({}, j.stats, {
       engine_used: hdr.engine||j.stats.engine_used, method_applied: hdr.method||j.stats.method_applied}));
-    log("Done by the Python backend ("+(hdr.engine||j.stats.engine_used)+").");
+    log(isAI ? "Done — edited by Nano Banana Pro ✨" : "Done by the Python backend ("+(hdr.engine||j.stats.engine_used)+").");
   }catch(err){
-    log("Backend unavailable ("+err.message+") — repairing locally in your browser instead…");
-    const out=localRepair(mode,tone,strength);
+    log(isAI ? ("AI Realistic unavailable: "+err.message+" — repairing locally instead…")
+             : ("Backend unavailable ("+err.message+") — repairing locally in your browser instead…"));
+    const out=localRepair(isAI?"repair":mode,tone,strength);
     showResult(out.dataURL,out.stats);
     log("Done locally. Tip: the deployed version uses the SegFormer AI backend when it is awake.");
   }
@@ -204,8 +207,8 @@ function localRepair(modeIn,tone,strength){
     const he=(g>r+5&&g>=b+8&&h>65&&h<175&&s>0.18)?1:0;
     let de=0;
     if(!he){ de=((r>=g-5&&g>b+10&&h>22&&h<68&&s>0.12&&s<0.75&&v>0.25)||
-                (r>b+25&&g>b+15&&h>=20&&h<70&&v>0.45&&r>=g-12)||
-                (r>b+18&&g>b+8&&h>=15&&h<78&&v>0.5&&s<0.35&&r>g-18))?1:0; }
+                (r>b+25&&g>b+15&&h>=20&&h<70&&v>0.45&&v<0.92&&s>0.10&&r>=g-12)||
+                (r>b+18&&g>b+8&&h>=15&&h<78&&v>0.5&&v<0.92&&s<0.35&&r>g-18))?1:0; }
     healthy[i]=he; dead[i]=de;
     if(he){hn++;med[0]+=r;med[1]+=g;med[2]+=b;}
     if(de){dn++;deadTone[0]+=r;deadTone[1]+=g;deadTone[2]+=b;}

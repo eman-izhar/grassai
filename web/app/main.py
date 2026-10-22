@@ -17,9 +17,19 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
-    from app._grass import handle_analyze, handle_repair, health_payload
+    from app._grass import (
+        handle_analyze,
+        handle_repair,
+        handle_repair_ai,
+        health_payload,
+    )
 except ImportError:  # running inside the package directory directly
-    from _grass import handle_analyze, handle_repair, health_payload
+    from _grass import (
+        handle_analyze,
+        handle_repair,
+        handle_repair_ai,
+        health_payload,
+    )
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -72,6 +82,16 @@ async def analyze(request: Request):
 async def repair(request: Request):
     try:
         payload, headers = handle_repair(await request.body())
+        return JSONResponse(content=payload, headers=headers)
+    except Exception as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+
+
+@app.post("/api/repair-ai")
+@app.post("/repair-ai")
+async def repair_ai(request: Request):
+    try:
+        payload, headers = handle_repair_ai(await request.body())
         return JSONResponse(content=payload, headers=headers)
     except Exception as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})

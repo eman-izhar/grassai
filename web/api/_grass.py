@@ -128,8 +128,8 @@ def colour_masks(rgb: np.ndarray) -> dict:
     h, s, v = _hsv(rgb)
     healthy = (G > R + 5) & (G >= B + 8) & (h > 65) & (h < 175) & (s > 0.18)
     dead = (R >= G - 5) & (G > B + 10) & (h > 22) & (h < 68) & (s > 0.12) & (s < 0.75) & (v > 0.25) & (~healthy)
-    dead2 = (R > B + 25) & (G > B + 15) & (h >= 20) & (h < 70) & (v > 0.45) & (~healthy) & (R >= G - 12)
-    pale = (R > B + 18) & (G > B + 8) & (h >= 15) & (h < 78) & (v > 0.5) & (~healthy) & (s < 0.35) & (R > G - 18)
+    dead2 = (R > B + 25) & (G > B + 15) & (h >= 20) & (h < 70) & (v > 0.45) & (v < 0.92) & (s > 0.10) & (~healthy) & (R >= G - 12)
+    pale = (R > B + 18) & (G > B + 8) & (h >= 15) & (h < 78) & (v > 0.5) & (v < 0.92) & (~healthy) & (s < 0.35) & (R > G - 18)
     dead_all = dead | dead2 | pale
     return {"healthy": healthy, "dead": dead_all, "grass_colour": healthy | dead_all}
 
