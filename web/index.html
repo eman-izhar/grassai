@@ -15,6 +15,7 @@
   .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
   #drop{border:2px dashed var(--line);border-radius:12px;padding:28px;text-align:center;cursor:pointer;color:var(--mut)}
   #drop.over{border-color:var(--acc);color:var(--txt)}
+  #preview{width:100%;border-radius:12px;display:block;margin-top:12px;border:1px solid var(--line)}
   .row{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
   label{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
   select,input[type=color]{background:#0d2016;color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:7px}
@@ -44,7 +45,8 @@
 </header>
 <main>
   <div class="card">
-    <div id="drop">Tap or drop a photo here<input type="file" id="file" accept="image/*" hidden></div>
+    <div id="drop">Tap, drop, or paste (Ctrl+V) a photo here<input type="file" id="file" accept="image/*" hidden></div>
+    <img id="preview" alt="Your uploaded photo" hidden>
     <div class="row" style="margin-top:14px">
       <div><label>Mode</label>
         <select id="mode">
@@ -113,13 +115,25 @@ drop.onclick=()=>file.click();
 ["dragover","dragleave","drop"].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.toggle("over",e==="dragover");}));
 drop.addEventListener("drop",ev=>{ if(ev.dataTransfer.files[0]) loadFile(ev.dataTransfer.files[0]); });
 file.onchange=()=>{ if(file.files[0]) loadFile(file.files[0]); };
+document.addEventListener("paste",e=>{
+  const items=(e.clipboardData&&e.clipboardData.items)||[];
+  for(const it of items){
+    if(it.type&&it.type.indexOf("image/")===0){
+      const f=it.getAsFile(); if(f){ loadFile(f); e.preventDefault(); }
+      break;
+    }
+  }
+});
 $("strength").oninput=e=>$("sv").textContent=e.target.value+"%";
 $("cmpRange").oninput=e=>{ $("topWrap").style.clipPath=`inset(0 0 0 ${e.target.value}%)`; };
 
 function loadFile(f){
   const rd=new FileReader();
   rd.onload=()=>{ srcDataURL=rd.result; const im=new Image();
-    im.onload=()=>{ srcImg=im; $("run").disabled=false; log("Photo loaded: "+im.naturalWidth+"×"+im.naturalHeight+". Tap “Fix my grass”."); };
+    im.onload=()=>{ srcImg=im; $("run").disabled=false;
+      const pv=$("preview"); pv.src=srcDataURL; pv.hidden=false;
+      drop.firstChild.textContent="Photo loaded ✓ — tap here to choose a different one";
+      log("Photo loaded: "+im.naturalWidth+"×"+im.naturalHeight+". Tap “Fix my grass”."); };
     im.src=srcDataURL; };
   rd.readAsDataURL(f);
 }
