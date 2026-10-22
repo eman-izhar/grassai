@@ -50,9 +50,10 @@
     <div class="row" style="margin-top:14px">
       <div><label>Mode</label>
         <select id="mode">
+          <option value="ai-own" selected>🧠 Our AI — SegFormer in your browser (free)</option>
           <option value="ai">✨ AI Realistic — Nano Banana Pro</option>
           <option value="ai-free">AI Free — HF Instruct (beta)</option>
-          <option value="auto" selected>Auto (AI API → local fallback)</option>
+          <option value="auto">Auto (AI API → local fallback)</option>
           <option value="repair">Dead Patch Repair</option>
           <option value="recolor">Recolour only</option>
         </select></div>
@@ -150,12 +151,20 @@ $("run").onclick=async()=>{
   const isAI = mode==="ai"||mode==="ai-free";
   const aiUrl = mode==="ai" ? "/api/repair-ai" : "/api/repair-hf";
   const aiName = mode==="ai" ? "AI Realistic" : "AI Free";
+  let lawnMask=null;
+  if(mode==="ai-own"){
+    log("🧠 Our AI is studying your photo… (the first time, it downloads a small AI brain, ~5 MB)");
+    try{ lawnMask=await window.__aiLawnMask(srcDataURL); }catch(_){ lawnMask=null; }
+    log(lawnMask ? "🧠 Lawn found by AI — repairing only the lawn, house stays untouched…"
+                 : "AI detection could not load — using the standard repair instead…");
+  }
   try{
     log(mode==="ai" ? "Asking Nano Banana Pro to re-imagine the lawn… (can take ~20–40s)"
         : mode==="ai-free" ? "Asking the free HF AI to edit the lawn… (can take ~30–60s)"
+        : mode==="ai-own" ? "Repairing with AI guidance…"
         : "Asking the AI backend…");
     const r=await fetch(isAI?aiUrl:"/api/repair",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({image:srcDataURL,mode,tone,strength})});
+      body:JSON.stringify({image:srcDataURL,mode,tone,strength,...(lawnMask?{lawn_mask:lawnMask}:{})})});
     if(!r.ok){ let msg="API "+r.status; try{ const ej=await r.json(); if(ej&&ej.error) msg=ej.error; }catch(_){ } throw new Error(msg); }
     const j=await r.json();
     const hdr={engine:r.headers.get("X-Grass-Engine"),dead:r.headers.get("X-Grass-Dead-Pct"),
@@ -164,11 +173,12 @@ $("run").onclick=async()=>{
       engine_used: hdr.engine||j.stats.engine_used, method_applied: hdr.method||j.stats.method_applied}));
     log(mode==="ai" ? "Done — edited by Nano Banana Pro ✨"
         : mode==="ai-free" ? "Done — edited by the free HF AI"
+        : mode==="ai-own" ? "Done — 🧠 Our AI found the lawn, the repair engine restored it."
         : "Done by the Python backend ("+(hdr.engine||j.stats.engine_used)+").");
   }catch(err){
     log(isAI ? (aiName+" unavailable: "+err.message+" — repairing locally instead…")
              : ("Backend unavailable ("+err.message+") — repairing locally in your browser instead…"));
-    const out=localRepair(isAI?"repair":mode,tone,strength);
+    const out=localRepair(isAI||mode==="ai-own"?"repair":mode,tone,strength);
     showResult(out.dataURL,out.stats);
     log("Done locally. Tip: the deployed version uses the SegFormer AI backend when it is awake.");
   }
@@ -269,6 +279,63 @@ function localRepair(modeIn,tone,strength){
       grass_pct:+(gn/N*100).toFixed(1), healthy_pct:+(hn/N*100).toFixed(1),
       dead_pct:+(dn/N*100).toFixed(1), healthy_tone_hex:hex(matched), tone_applied_hex:hex(target) } };
 }
+</script>
+
+<script type="module">
+  // "Our own AI": SegFormer-B0 (ADE20k) running 100% in the visitor's
+  // browser via Transformers.js. Model weights are public files on the
+  // Hugging Face CDN - no API key, no credits, no per-call cost. The
+  // lawn mask (grass/earth/field/land) is sent with the repair request;
+  // any failure returns null and the standard repair runs instead.
+  let segPromise = null;
+  function getSegmenter(){
+    if(!segPromise){
+      segPromise = (async () => {
+        const mod = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.3.3/dist/transformers.min.js");
+        mod.env.allowLocalModels = false;
+        return await mod.pipeline("image-segmentation",
+          "Xenova/segformer-b0-finetuned-ade-512-512", { dtype: "q8" });
+      })();
+    }
+    return segPromise;
+  }
+  window.__aiLawnMask = async function(imageSrc){
+    try{
+      const seg = await getSegmenter();
+      const out = await seg(imageSrc);
+      const KEEP = ["grass", "earth", "field", "land"];
+      const probe = new Image();
+      await new Promise((res, rej)=>{ probe.onload=res; probe.onerror=rej; probe.src=imageSrc; });
+      const scale = Math.min(1, 1280 / probe.naturalWidth);
+      const tw = Math.max(2, Math.round(probe.naturalWidth * scale));
+      const th = Math.max(2, Math.round(probe.naturalHeight * scale));
+      const cv = document.createElement("canvas"); cv.width = tw; cv.height = th;
+      const ctx = cv.getContext("2d");
+      ctx.fillStyle = "#000"; ctx.fillRect(0, 0, tw, th);
+      ctx.globalCompositeOperation = "lighten";
+      let any = false;
+      for(const sgm of out){
+        if(!KEEP.includes(sgm.label)) continue;
+        any = true;
+        const m = sgm.mask;
+        const mc = document.createElement("canvas"); mc.width = m.width; mc.height = m.height;
+        const mctx = mc.getContext("2d");
+        const id = mctx.createImageData(m.width, m.height);
+        for(let i = 0; i < m.data.length; i++){
+          const o = i * 4;
+          id.data[o] = id.data[o+1] = id.data[o+2] = m.data[i];
+          id.data[o+3] = 255;
+        }
+        mctx.putImageData(id, 0, 0);
+        ctx.drawImage(mc, 0, 0, tw, th);
+      }
+      if(!any) return null;
+      return cv.toDataURL("image/png");
+    }catch(e){
+      console.warn("AI lawn mask failed:", e);
+      return null;
+    }
+  };
 </script>
 </body>
 </html>

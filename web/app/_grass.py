@@ -384,6 +384,246 @@ def repair(rgb: np.ndarray, mode: str = "auto", tone="match",
             "grass_mask": a["grass_mask"], "dead": dead}
 
 
+# ------------------------------------------------------------- repair v2
+def _mirror_fill(rgb, donor, target_area, alpha, target_tone):
+    """Flip-donor fill (v2.1 method): crisp for scattered dead patches
+    surrounded by donor grass. Returns (fill, covered_fraction, leftover)."""
+    d1 = np.fliplr(rgb); b1 = np.fliplr(donor)
+    d2 = np.flipud(rgb); b2 = np.flipud(donor)
+    d3 = np.flipud(np.fliplr(rgb)); b3 = np.flipud(np.fliplr(donor))
+    fill = np.zeros_like(rgb)
+    use1 = b1
+    use2 = (~use1) & b2
+    use3 = (~use1) & (~use2) & b3
+    fill[use1] = d1[use1]; fill[use2] = d2[use2]; fill[use3] = d3[use3]
+    filled = use1 | use2 | use3
+    zone = alpha > 0.3
+    covered = float((filled & zone).sum()) / max(float(zone.sum()), 1.0)
+    grade_area = filled & zone
+    if int(grade_area.sum()) > 50:
+        donor_med = np.median(fill[grade_area], axis=0)
+        shift = target_tone - donor_med
+        fill = np.clip(fill + shift[None, None, :] * 0.85, 0, 255)
+    rest = ~filled & zone
+    leftover = int(rest.sum())
+    if rest.any():
+        Y = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+        med_dead_y = float(np.median(Y[target_area])) if target_area.any() else 150.0
+        Yd1 = 0.299 * d1[..., 0] + 0.587 * d1[..., 1] + 0.114 * d1[..., 2]
+        scale = np.clip(Yd1 / max(med_dead_y, 1.0), 0.6, 1.25)
+        base = np.clip(target_tone[None, None, :] * 0.95 * scale[..., None], 0, 255)
+        blur_all = np.asarray(
+            Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).filter(
+                ImageFilter.GaussianBlur(3))
+        ).astype(np.float32)
+        resid = np.where(donor[..., None], rgb - blur_all, 0.0)
+        Hh, Ww = rgb.shape[:2]
+        grain = np.zeros_like(rgb)
+        rng = np.random.default_rng(7)
+        donor_pts = np.argwhere(donor)
+        if len(donor_pts) > 500:
+            tile = 56
+            for ty in range(0, Hh, tile):
+                for tx in range(0, Ww, tile):
+                    hh2 = min(tile, Hh - ty); ww2 = min(tile, Ww - tx)
+                    cy, cx = donor_pts[rng.integers(0, len(donor_pts))]
+                    sy = min(max(cy - tile // 2, 0), max(Hh - tile, 0))
+                    sx = min(max(cx - tile // 2, 0), max(Ww - tile, 0))
+                    grain[ty:ty + hh2, tx:tx + ww2] = resid[sy:sy + hh2, sx:sx + ww2]
+        fill[rest] = np.clip(base + grain * 0.9, 0, 255)[rest]
+    return fill, covered, leftover
+
+
+def _block_fill(rgb, donor, target_area, target_tone):
+    """
+    Block texture synthesis with per-block colour transfer: for big
+    bare areas (where flip-donors run out), copy real grass blocks from
+    the photo's own donor areas and re-grade each block's colour
+    statistics onto the desired green (Reinhard-style mean/std transfer).
+    Returns (fill, leftover_px).
+    """
+    Ymap = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    YblurD = np.asarray(
+        Image.fromarray(Ymap.astype(np.uint8)).filter(ImageFilter.GaussianBlur(24))
+    ).astype(np.float32)
+    medY_donor = float(np.median(Ymap[donor])) if int(donor.sum()) > 50 else 120.0
+    ratioD = np.clip(YblurD / max(medY_donor, 1.0), 0.72, 1.28)
+    desired = np.clip(target_tone[None, None, :] * ratioD[..., None], 0, 255)
+
+    Hh, Ww = rgb.shape[:2]
+    BS = 44 if min(Hh, Ww) >= 200 else 24
+    ST = max(BS - 16, 8)
+    donor_blocks = []
+    for by in range(0, Hh - BS + 1, 16):
+        for bx in range(0, Ww - BS + 1, 16):
+            if float(donor[by:by + BS, bx:bx + BS].mean()) >= 0.85:
+                blk = rgb[by:by + BS, bx:bx + BS]
+                donor_blocks.append((
+                    float(blk.reshape(-1, 3).mean(axis=0).mean()),
+                    by, bx,
+                    blk.reshape(-1, 3).mean(axis=0),
+                    np.maximum(blk.reshape(-1, 3).std(axis=0), 6.0),
+                ))
+    fill = desired.copy()
+    leftover = int(target_area.sum())
+    if donor_blocks:
+        acc = np.zeros_like(rgb)
+        wsum = np.zeros((Hh, Ww), dtype=np.float32)
+        wy = np.clip(np.minimum(np.arange(BS), BS - 1 - np.arange(BS)) / 8.0, 0, 1) ** 0.5
+        win = (wy[:, None] * wy[None, :]).astype(np.float32)
+        don_std_global = np.median(
+            np.stack([db[4] for db in donor_blocks]), axis=0) * 0.9
+        n = 0
+        for by in range(0, Hh, ST):
+            for bx in range(0, Ww, ST):
+                hh = min(BS, Hh - by); ww = min(BS, Ww - bx)
+                if hh <= 4 or ww <= 4:
+                    continue
+                region = target_area[by:by + hh, bx:bx + ww]
+                if float(region.mean()) < 0.25:
+                    continue
+                want_y = float(desired[by:by + hh, bx:bx + ww].reshape(-1, 3).mean())
+                cand = sorted(donor_blocks, key=lambda db: abs(db[0] - want_y))[:5]
+                _, sy, sx, dmean, _ = cand[n % len(cand)]
+                n += 1
+                src = rgb[sy:sy + hh, sx:sx + ww]
+                smean = src.reshape(-1, 3).mean(axis=0)
+                sstd = np.maximum(src.reshape(-1, 3).std(axis=0), 6.0)
+                tmean = desired[by:by + hh, bx:bx + ww].reshape(-1, 3).mean(axis=0)
+                moved = (src - smean) / sstd * don_std_global + tmean
+                w = win[:hh, :ww]
+                acc[by:by + hh, bx:bx + ww] += moved * w[..., None]
+                wsum[by:by + hh, bx:bx + ww] += w
+        covered = wsum > 0.01
+        fill = np.where(covered[..., None],
+                        acc / np.maximum(wsum, 1e-6)[..., None], fill)
+        leftover = int((target_area & (~covered)).sum())
+        rest = target_area & (~covered)
+        if rest.any():
+            blur_all = np.asarray(
+                Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).filter(
+                    ImageFilter.GaussianBlur(3))
+            ).astype(np.float32)
+            resid = np.where(donor[..., None], rgb - blur_all, 0.0)
+            grain = np.zeros_like(rgb)
+            rng = np.random.default_rng(7)
+            donor_pts = np.argwhere(donor)
+            if len(donor_pts) > 500:
+                tile = 56
+                for ty in range(0, Hh, tile):
+                    for tx in range(0, Ww, tile):
+                        hh2 = min(tile, Hh - ty); ww2 = min(tile, Ww - tx)
+                        cy, cx = donor_pts[rng.integers(0, len(donor_pts))]
+                        sy2 = min(max(cy - tile // 2, 0), max(Hh - tile, 0))
+                        sx2 = min(max(cx - tile // 2, 0), max(Ww - tile, 0))
+                        grain[ty:ty + hh2, tx:tx + ww2] = resid[sy2:sy2 + hh2, sx2:sx2 + ww2]
+            fill[rest] = np.clip(desired + grain * 0.9, 0, 255)[rest]
+    return fill, leftover
+
+
+def repair_v2(rgb: np.ndarray, lawn_mask: np.ndarray, tone="match",
+              strength: float = 1.0) -> dict:
+    """
+    Mask-aware repair ("our own AI" pipeline): an external AI lawn mask
+    (SegFormer labels grass/earth/field/land) decides WHERE the lawn is,
+    so the house, sky, trees and driveway are never touched. Inside the
+    lawn, dead/dirt areas are filled with the photo's own real grass
+    texture - crisp flip-donor fill for scattered patches, block texture
+    synthesis with colour transfer for big bare areas - then the fill's
+    brightness is re-matched to the original light and shade, and the
+    surviving tufts are graded toward the same green.
+    """
+    rgb = rgb.astype(np.float32)
+    masks = colour_masks(rgb)
+    lawn = lawn_mask.astype(bool)
+    h, sat, v = _hsv(rgb)
+    R, G, B = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    strict_healthy = masks["healthy"] & lawn
+    donor = lawn & (h > 32) & (h < 175) & (sat > 0.07) & (G >= R - 10) \
+        & (G >= B - 4) & (v > 0.15) & (v < 0.97)
+    if int(donor.sum()) < 200:
+        donor = strict_healthy
+    target_area = lawn & (~donor) & (v < 0.96)
+
+    if int(strict_healthy.sum()) >= 200:
+        med = np.median(rgb[strict_healthy], axis=0)
+    elif int(donor.sum()) >= 50:
+        med = np.median(rgb[donor], axis=0)
+    else:
+        med = np.array([90.0, 124.0, 56.0])
+    target_tone = parse_tone(tone, med)
+    # keep the target a believable lawn green, never neon: moderate the
+    # vivid "best tuft" colour toward the lawn's overall grass colour
+    if str(tone).lower() in ("match", "auto", "match-photo") and int(donor.sum()) >= 50:
+        don_med_all = np.median(rgb[donor], axis=0)
+        target_tone = target_tone * 0.62 + don_med_all * 0.38
+        don_lum = float(0.299 * don_med_all[0] + 0.587 * don_med_all[1] + 0.114 * don_med_all[2])
+        t_lum = float(0.299 * target_tone[0] + 0.587 * target_tone[1] + 0.114 * target_tone[2])
+        if don_lum > 1.0 and t_lum > don_lum * 1.05:
+            target_tone = target_tone * (don_lum * 1.05 / t_lum)
+    lum = float(0.299 * target_tone[0] + 0.587 * target_tone[1] + 0.114 * target_tone[2])
+    mx, mn = float(target_tone.max()), float(target_tone.min())
+    if lum > 1.0 and (mx - mn) / lum > 0.85:
+        target_tone = target_tone * 0.82 + lum * 0.18
+
+    hard, alpha = _clean_mask(target_area)
+    core_im = Image.fromarray((target_area * 255).astype(np.uint8)).filter(
+        ImageFilter.MedianFilter(5))
+    core = np.asarray(core_im.filter(ImageFilter.MaxFilter(9))) > 127
+    interior = core & hard & (~donor)
+    alpha[interior] = np.maximum(alpha[interior], 0.95)
+
+    fill, covered_frac, leftover = _mirror_fill(
+        rgb, donor, target_area, alpha, target_tone)
+    fill_method = "mirror"
+    if covered_frac < 0.85:
+        fill, leftover = _block_fill(rgb, donor, target_area, target_tone)
+        fill_method = "block-synthesis"
+
+    # luminance transfer: keep the area's own light/shade pattern
+    Y = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    Yblur = np.asarray(
+        Image.fromarray(Y.astype(np.uint8)).filter(ImageFilter.GaussianBlur(24))
+    ).astype(np.float32)
+    F_L = 0.299 * fill[..., 0] + 0.587 * fill[..., 1] + 0.114 * fill[..., 2]
+    Fblur = np.asarray(
+        Image.fromarray(np.clip(F_L, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(24))
+    ).astype(np.float32)
+    adj = np.clip((Yblur + 30) / (Fblur + 30), 0.80, 1.25)
+    # living grass reads slightly darker than the dry dirt it replaces
+    adj = np.clip(adj * 0.92, 0.72, 1.20)
+    fill = np.clip(fill * adj[..., None], 0, 255)
+
+    out = rgb * (1 - alpha[..., None]) + fill * alpha[..., None]
+    # unify surviving tufts toward the same green
+    unify = lawn & donor & (alpha < 0.3)
+    if int(unify.sum()) > 50:
+        don_med = np.median(rgb[donor], axis=0)
+        shift = (target_tone - don_med) * 0.35
+        graded = np.clip(out + shift[None, None, :], 0, 255)
+        out = np.where(unify[..., None], graded, out)
+    if strength < 1.0:
+        out = rgb * (1 - strength) + out * strength
+    stats = {
+        "width": int(rgb.shape[1]),
+        "height": int(rgb.shape[0]),
+        "grass_pct": round(float(lawn.mean() * 100), 1),
+        "healthy_pct": round(float(strict_healthy.mean() * 100), 1),
+        "dead_pct": round(float(target_area.mean() * 100), 1),
+        "healthy_tone_hex": _hex(med),
+        "healthy_tone_rgb": [int(round(float(c))) for c in med],
+        "dead_tone_hex": None,
+        "engine_used": "ai-mask-synthesis-v2",
+        "segmentation": {"source": "browser-segformer", "model_id": MODEL_ID},
+        "method_applied": "ai-mask-repair:" + fill_method,
+        "tone_applied_hex": _hex(target_tone),
+        "strength": strength,
+        "leftover_px": leftover,
+    }
+    return {"image": np.clip(out, 0, 255).astype(np.uint8), "stats": stats,
+            "grass_mask": lawn, "dead": target_area}
+
+
 # ------------------------------------------------------------------ HTTP plumbing (shared by handlers)
 def health_payload() -> dict:
     return {
@@ -430,12 +670,34 @@ def handle_repair(body: bytes) -> tuple[dict, dict]:
         strength = float(req.get("strength", 1.0))
     except (TypeError, ValueError):
         strength = 1.0
-    result = repair(
-        rgb,
-        mode=str(req.get("mode", "auto")),
-        tone=req.get("tone", "match"),
-        strength=min(1.0, max(0.0, strength)),
-    )
+    strength = min(1.0, max(0.0, strength))
+    # AI lawn mask supplied by the browser (SegFormer in Transformers.js)?
+    lawn = None
+    if req.get("lawn_mask"):
+        try:
+            mim = Image.open(io.BytesIO(decode_image_field(req["lawn_mask"]))).convert("L")
+            if mim.size != (rgb.shape[1], rgb.shape[0]):
+                mim = mim.resize((rgb.shape[1], rgb.shape[0]), Image.NEAREST)
+            cand = np.asarray(mim) > 127
+            frac = float(cand.mean())
+            healthy_in = int((colour_masks(rgb.astype(np.float32))["healthy"] & cand).sum())
+            if 0.005 < frac <= 1.0 and healthy_in >= 200:
+                lawn = cand
+        except Exception:
+            lawn = None
+    if lawn is not None:
+        result = repair_v2(
+            rgb, lawn, tone=req.get("tone", "match"), strength=strength
+        )
+    else:
+        result = repair(
+            rgb,
+            mode=str(req.get("mode", "auto")),
+            tone=req.get("tone", "match"),
+            strength=strength,
+        )
+        if req.get("lawn_mask"):
+            result["stats"]["mask_rejected"] = True
     payload = {"image": data_url(png_bytes(result["image"])), "stats": result["stats"]}
     return payload, grass_headers(result["stats"])
 
