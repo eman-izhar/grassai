@@ -22,12 +22,23 @@ except ImportError:  # running inside the package directory directly
     from _grass import handle_analyze, handle_repair, health_payload
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 app = FastAPI(title="Grass Replacement AI Agent")
 
+_INDEX = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "index.html"
+)
+
 
 @app.get("/")
+def home():
+    # The single entrypoint app receives every request, so it serves the
+    # frontend page itself at the root instead of the health payload.
+    with open(_INDEX, encoding="utf-8") as fh:
+        return HTMLResponse(fh.read())
+
+
 @app.get("/api/health")
 @app.get("/health")
 def health():
