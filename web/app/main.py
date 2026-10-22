@@ -22,9 +22,21 @@ except ImportError:  # running inside the package directory directly
     from _grass import handle_analyze, handle_repair, health_payload
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 app = FastAPI(title="Grass Replacement AI Agent")
+
+_FAVICON_SVG = (
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+    "<text y='.9em' font-size='90'>\U0001F33F</text></svg>"
+)
+
+
+@app.get("/favicon.ico")
+def favicon():
+    # Without this, browsers' automatic /favicon.ico request 404s in the
+    # console even though the app itself works fine.
+    return Response(content=_FAVICON_SVG, media_type="image/svg+xml")
 
 _INDEX = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "index.html"
