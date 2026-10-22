@@ -521,6 +521,30 @@ def _block_fill(rgb, donor, target_area, target_tone):
     return fill, leftover
 
 
+def _grain_field(rgb: np.ndarray, donor: np.ndarray) -> np.ndarray:
+    """High-frequency grass-blade residual tiled from real donor grass -
+    restores micro-texture on fills that came out too smooth."""
+    blur_all = np.asarray(
+        Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).filter(
+            ImageFilter.GaussianBlur(3))
+    ).astype(np.float32)
+    resid = np.where(donor[..., None], rgb - blur_all, 0.0)
+    Hh, Ww = rgb.shape[:2]
+    grain = np.zeros_like(rgb)
+    rng = np.random.default_rng(11)
+    donor_pts = np.argwhere(donor)
+    if len(donor_pts) > 500:
+        tile = 30
+        for ty in range(0, Hh, tile):
+            for tx in range(0, Ww, tile):
+                hh = min(tile, Hh - ty); ww = min(tile, Ww - tx)
+                cy, cx = donor_pts[rng.integers(0, len(donor_pts))]
+                sy = min(max(cy - tile // 2, 0), max(Hh - tile, 0))
+                sx = min(max(cx - tile // 2, 0), max(Ww - tile, 0))
+                grain[ty:ty + hh, tx:tx + ww] = resid[sy:sy + hh, sx:sx + ww]
+    return grain
+
+
 def repair_v2(rgb: np.ndarray, lawn_mask: np.ndarray, tone="match",
               strength: float = 1.0) -> dict:
     """
@@ -576,7 +600,8 @@ def repair_v2(rgb: np.ndarray, lawn_mask: np.ndarray, tone="match",
     fill, covered_frac, leftover = _mirror_fill(
         rgb, donor, target_area, alpha, target_tone)
     fill_method = "mirror"
-    if covered_frac < 0.85:
+    target_frac = float(target_area.mean())
+    if covered_frac < 0.85 or target_frac > 0.20:
         fill, leftover = _block_fill(rgb, donor, target_area, target_tone)
         fill_method = "block-synthesis"
 
@@ -595,6 +620,10 @@ def repair_v2(rgb: np.ndarray, lawn_mask: np.ndarray, tone="match",
     fill = np.clip(fill * adj[..., None], 0, 255)
 
     out = rgb * (1 - alpha[..., None]) + fill * alpha[..., None]
+    # restore micro-texture where the fill came out smooth (felt look)
+    grain_amp = 0.95 if fill_method == "block-synthesis" else 0.45
+    grain = _grain_field(rgb, donor)
+    out = np.clip(out + grain * (alpha * grain_amp)[..., None], 0, 255)
     # unify surviving tufts toward the same green
     unify = lawn & donor & (alpha < 0.3)
     if int(unify.sum()) > 50:
