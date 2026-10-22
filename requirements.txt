@@ -1,0 +1,16 @@
+# Grass Replacement AI Agent — Python backend
+# NOTE (PyTorch CPU): install the CPU wheel first on a plain host:
+#   pip install --index-url https://download.pytorch.org/whl/cpu torch
+# The Dockerfile already does this. requirements below then reuse it.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+pydantic>=2.6
+numpy>=1.26
+pillow>=10.2
+opencv-python-headless>=4.9
+transformers>=4.40
+huggingface-hub>=0.23
+torch>=2.2
+torchvision>=0.17
+scipy>=1.14
