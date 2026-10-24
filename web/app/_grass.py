@@ -813,10 +813,10 @@ def _repair_full_v2(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
     chroma_blur = np.stack([
         np.asarray(Image.fromarray(
             np.clip(chroma[..., c] + 128, 0, 255).astype(np.uint8)
-        ).filter(ImageFilter.GaussianBlur(36))).astype(np.float32) - 128.0
+        ).filter(ImageFilter.GaussianBlur(22))).astype(np.float32) - 128.0
         for c in range(3)
     ], axis=-1)
-    chroma_new = chroma * 0.18 + chroma_blur * 0.82
+    chroma_new = chroma * 0.32 + chroma_blur * 0.68
     unified = np.clip(Yo[..., None] + chroma_new, 0, 255)
     out = np.where((alpha > 0.5)[..., None], unified, out)
 
@@ -852,6 +852,17 @@ def _repair_full_v2(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
         Yo2 = 0.299 * out[..., 0] + 0.587 * out[..., 1] + 0.114 * out[..., 2]
         factor = np.clip(1.0 + (grainY * (alpha * 0.9)) / 110.0, 0.82, 1.20)
         out = np.clip(out * factor[..., None], 0, 255)
+    # crispness: put the photo's OWN fine blade detail back over the
+    # smoothed fill (the previous smooth version washed it out and the
+    # lawn read as blurred). Detail = original luminance minus its
+    # small blur; added equally to all channels so colour stays even.
+    Yo = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    Yo_blur = np.asarray(
+        Image.fromarray(np.clip(Yo, 0, 255).astype(np.uint8)).filter(
+            ImageFilter.GaussianBlur(2.5))
+    ).astype(np.float32)
+    detail = np.clip(Yo - Yo_blur, -40.0, 40.0)
+    out = np.clip(out + (detail * (alpha * 0.85))[..., None], 0, 255)
     if strength < 1.0:
         out = rgb * (1 - strength) + out * strength
     dead_in = lawn & masks["dead"]
@@ -867,7 +878,7 @@ def _repair_full_v2(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
         "engine_used": engine,
         "segmentation": {"source": "browser-segformer" if lawn_mask is not None else "colour",
                          "model_id": MODEL_ID},
-        "method_applied": "full-lawn-replacement-v2-smooth",
+        "method_applied": "full-lawn-replacement-v2-crisp",
         "tone_applied_hex": _hex(target_tone),
         "strength": strength,
         "leftover_px": leftover,
