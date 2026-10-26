@@ -1033,13 +1033,13 @@ def _tile_band(tex, hh, W, T, rng):
     return acc / np.maximum(wacc, 1e-6)[..., None]
 
 
-def _fresh_grass(rgb, lawn, tex_key, tone, strength, engine):
-    """Lay a real fresh-grass texture over the lawn, perspective-scaled
-    and re-lit from the photo's own light. Falls back to recolour if the
-    texture cannot be loaded."""
+def _texture_fill(rgb, lawn, tex_key, tone):
+    """Fresh-grass texture laid over the lawn, perspective-scaled and
+    re-lit from the photo's own light. Returns the lit texture image
+    (full frame; only the lawn area is meaningful) or None."""
     tex = _load_texture(tex_key)
     if tex is None or int(lawn.sum()) < 50:
-        return _full_recolour(rgb, lawn, tone, strength, engine)
+        return None
     masks = colour_masks(rgb)
     strict_healthy = masks["healthy"] & lawn
     H, W = rgb.shape[:2]
@@ -1089,8 +1089,29 @@ def _fresh_grass(rgb, lawn, tex_key, tone, strength, engine):
         target = parse_tone(tone, donor_med)
         scale = np.clip(target / np.maximum(donor_med, 1.0), 0.5, 1.8)
         lit = np.clip(lit * scale[None, None, :], 0, 255)
+    return lit
+
+
+def _hybrid_grass(rgb, lawn, tex_key, tone, strength, engine, mix=0.45):
+    """Hybrid: the photo's own recoloured grass (structure, mowing
+    variation, light) blended with fresh-grass texture (density, new
+    look). Pure texture alone degenerated into a flat carpet at real
+    photo distance; pure recolour was 'just adding colour'. The blend
+    keeps the lawn reading as THIS lawn, only thicker and newer.
+    Falls back to pure recolour if the texture cannot be loaded."""
+    rec = _full_recolour(rgb, lawn, tone, 1.0, engine)
+    lit = _texture_fill(rgb, lawn, tex_key, tone)
+    if lit is None:
+        if strength < 1.0:
+            img = rgb * (1 - strength) + rec["image"] * strength
+            rec = dict(rec)
+            rec["image"] = np.clip(img, 0, 255).astype(np.uint8)
+        return rec
+    masks = colour_masks(rgb)
+    strict_healthy = masks["healthy"] & lawn
+    blend = rec["image"].astype(np.float32) * (1 - mix) + lit * mix
     hard, alpha = _clean_mask(lawn)
-    out = rgb * (1 - alpha[..., None]) + lit * alpha[..., None]
+    out = rgb * (1 - alpha[..., None]) + blend * alpha[..., None]
     if strength < 1.0:
         out = rgb * (1 - strength) + out * strength
     dead_in = lawn & masks["dead"]
@@ -1100,14 +1121,14 @@ def _fresh_grass(rgb, lawn, tex_key, tone, strength, engine):
         "grass_pct": round(float(lawn.mean() * 100), 1),
         "healthy_pct": round(float(strict_healthy.mean() * 100), 1),
         "dead_pct": round(float(dead_in.mean() * 100), 1),
-        "healthy_tone_hex": _hex(donor_med),
-        "healthy_tone_rgb": [int(round(float(c))) for c in donor_med],
+        "healthy_tone_hex": rec["stats"]["healthy_tone_hex"],
+        "healthy_tone_rgb": rec["stats"]["healthy_tone_rgb"],
         "dead_tone_hex": None,
         "engine_used": engine,
         "segmentation": {"source": "browser-segformer", "model_id": MODEL_ID},
-        "method_applied": "full-lawn-fresh-grass",
+        "method_applied": "full-lawn-hybrid",
         "grass_type": tex_key,
-        "tone_applied_hex": _hex(target),
+        "tone_applied_hex": rec["stats"]["tone_applied_hex"],
         "strength": strength,
         "leftover_px": 0,
     }
@@ -1119,10 +1140,11 @@ def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
                 tone="match", strength: float = 1.0,
                 grass="lush") -> dict:
     """
-    Full Lawn router: lay a real fresh-grass texture over the whole
-    lawn (see _fresh_grass). Recolour (v3) is only the fallback when
-    no texture is requested or it fails to load - a colour shift alone
-    cannot make old patchy grass look like NEW grass.
+    Full Lawn router: hybrid (see _hybrid_grass) - the photo's own
+    recoloured grass blended with fresh-grass texture. Pure texture
+    alone read as a flat carpet at photo distance; pure recolour was
+    'just adding colour'. Recolour (v3) is the fallback when no
+    texture is requested or it fails to load.
     """
     rgb_f = rgb.astype(np.float32)
     masks = colour_masks(rgb_f)
@@ -1134,7 +1156,7 @@ def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
         lawn = lawn_mask.astype(bool)
     g = str(grass or "lush").lower()
     if g in ("lush", "fine", "mowed"):
-        return _fresh_grass(rgb_f, lawn, g, tone, strength, engine)
+        return _hybrid_grass(rgb_f, lawn, g, tone, strength, engine)
     return _full_recolour(rgb_f, lawn, tone, strength, engine)
 
 
