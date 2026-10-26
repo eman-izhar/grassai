@@ -68,6 +68,12 @@
           <option value="lush">Lush</option>
           <option value="custom">Custom colour →</option>
         </select></div>
+      <div><label>Grass</label>
+        <select id="grass">
+          <option value="lush" selected>Fresh Lush</option>
+          <option value="fine">Fine</option>
+          <option value="mowed">Fresh Mowed</option>
+        </select></div>
       <div><label>Custom</label><input type="color" id="custom" value="#2e8c3c"></div>
       <div style="flex:1;min-width:160px"><label>Strength <span id="sv">100%</span></label>
         <input type="range" id="strength" min="0" max="100" value="100" style="width:100%"></div>
@@ -148,7 +154,7 @@ $("run").onclick=async()=>{
   if(!srcImg) return;
   $("run").disabled=true;
   const mode=$("mode").value, tone=$("tone").value==="custom"?$("custom").value:$("tone").value,
-        strength=$("strength").value/100;
+        grass=$("grass").value, strength=$("strength").value/100;
   const isAI = mode==="ai"||mode==="ai-free";
   const aiUrl = mode==="ai" ? "/api/repair-ai" : "/api/repair-hf";
   const aiName = mode==="ai" ? "AI Realistic" : "AI Free";
@@ -166,7 +172,7 @@ $("run").onclick=async()=>{
         : mode==="full-lawn" ? "Re-laying the whole lawn with fresh grass…"
         : "Asking the AI backend…");
     const r=await fetch(isAI?aiUrl:"/api/repair",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({image:srcDataURL,mode:(mode==="full-lawn"?"full":mode),tone,strength,...(lawnMask?{lawn_mask:lawnMask}:{})})});
+      body:JSON.stringify({image:srcDataURL,mode:(mode==="full-lawn"?"full":mode),tone,grass,strength,...(lawnMask?{lawn_mask:lawnMask}:{})})});
     if(!r.ok){ let msg="API "+r.status; try{ const ej=await r.json(); if(ej&&ej.error) msg=ej.error; }catch(_){ } throw new Error(msg); }
     const j=await r.json();
     const hdr={engine:r.headers.get("X-Grass-Engine"),dead:r.headers.get("X-Grass-Dead-Pct"),

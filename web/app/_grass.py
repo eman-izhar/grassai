@@ -958,16 +958,171 @@ def _full_recolour(rgb, lawn, tone, strength, engine):
             "grass_mask": lawn, "dead": dead_in}
 
 
+# ------------------------------------------------------- Fresh grass textures
+# Real lawn photos (Pexels, free licence - see textures/TEXTURES.md)
+# bundled as base64 chunks (GitHub push caps single files ~128KB).
+# Full Lawn lays one of these over the lawn: real blades, not a colour
+# shift of the old grass. Tiled with random flips/rotations and feathered
+# seams, scaled by perspective (smaller far away, bigger close up), and
+# re-lit from the photo's own broad sun/shade so it sits in the scene.
+TEX_DIR = os.path.join(os.path.dirname(__file__), "textures")
+_TEX_CACHE: dict = {}
+
+
+def _load_texture(key: str):
+    if key in _TEX_CACHE:
+        return _TEX_CACHE[key]
+    arr = None
+    try:
+        names = sorted(
+            (f for f in os.listdir(TEX_DIR) if f.startswith(key + ".b64.")),
+            key=lambda f: int(f.rsplit(".", 1)[1]),
+        )
+        if names:
+            raw = b"".join(
+                open(os.path.join(TEX_DIR, f), "rb").read() for f in names
+            )
+            arr = np.asarray(
+                Image.open(io.BytesIO(base64.b64decode(raw))).convert("RGB")
+            ).astype(np.float32)
+    except Exception:
+        arr = None
+    _TEX_CACHE[key] = arr
+    return arr
+
+
+def _tile_band(tex, hh, W, T, rng):
+    """Tile tex over a (hh, W) strip: random flips/rotations per tile,
+    feathered overlap-add, so no seams or visible repetition."""
+    acc = np.zeros((hh, W, 3), dtype=np.float32)
+    wacc = np.zeros((hh, W), dtype=np.float32)
+    step = max(24, int(T * 0.66))
+    ramp = max(8, T // 6)
+    for ty in range(-T // 3, hh, step):
+        for tx in range(-T // 3, W, step):
+            tile = tex
+            k = int(rng.integers(0, 4))
+            if k:
+                tile = np.rot90(tile, k)
+            if bool(rng.integers(0, 2)):
+                tile = np.flip(tile, axis=1)
+            tile = np.asarray(
+                Image.fromarray(np.clip(tile, 0, 255).astype(np.uint8)).resize(
+                    (T, T), Image.LANCZOS
+                )
+            ).astype(np.float32)
+            y0, y1 = max(ty, 0), min(ty + T, hh)
+            x0, x1 = max(tx, 0), min(tx + T, W)
+            if y1 <= y0 or x1 <= x0:
+                continue
+            oy0, ox0 = y0 - ty, x0 - tx
+            thh, tww = y1 - y0, x1 - x0
+            wy = np.ones(thh, dtype=np.float32)
+            wx = np.ones(tww, dtype=np.float32)
+            if thh > 2 * ramp:
+                wy[:ramp] = np.linspace(0, 1, ramp)
+                wy[-ramp:] = np.linspace(1, 0, ramp)
+            if tww > 2 * ramp:
+                wx[:ramp] = np.linspace(0, 1, ramp)
+                wx[-ramp:] = np.linspace(1, 0, ramp)
+            win = (wy[:, None] * wx[None, :]).astype(np.float32)
+            acc[y0:y1, x0:x1] += (
+                tile[oy0:oy0 + thh, ox0:ox0 + tww] * win[..., None]
+            )
+            wacc[y0:y1, x0:x1] += win
+    return acc / np.maximum(wacc, 1e-6)[..., None]
+
+
+def _fresh_grass(rgb, lawn, tex_key, tone, strength, engine):
+    """Lay a real fresh-grass texture over the lawn, perspective-scaled
+    and re-lit from the photo's own light. Falls back to recolour if the
+    texture cannot be loaded."""
+    tex = _load_texture(tex_key)
+    if tex is None or int(lawn.sum()) < 50:
+        return _full_recolour(rgb, lawn, tone, strength, engine)
+    masks = colour_masks(rgb)
+    strict_healthy = masks["healthy"] & lawn
+    H, W = rgb.shape[:2]
+    ys, _ = np.where(lawn)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    rng = np.random.default_rng(11)
+    NB = 12
+    facc = np.zeros((H, W, 3), dtype=np.float32)
+    fw = np.zeros((H, W), dtype=np.float32)
+    edges = np.linspace(y0, y1, NB + 1).astype(int)
+    for bi in range(NB):
+        by0, by1 = int(edges[bi]), int(edges[bi + 1])
+        if by1 <= by0:
+            continue
+        frac = ((by0 + by1) / 2 - y0) / max(y1 - y0, 1)
+        # Donor photos are close-ups: at real-estate photo distance the
+        # blades must be SMALL (a few px), or the lawn reads as a giant
+        # pasted close-up. Tile ~5% of image width far away, ~10% close.
+        T = max(28, int(W * (0.05 + 0.05 * frac)))
+        sy0, sy1 = max(0, by0 - 16), min(H, by1 + 16)
+        strip = _tile_band(tex, sy1 - sy0, W, T, rng)
+        w = np.ones(sy1 - sy0, dtype=np.float32)
+        if bi > 0:
+            w[:16] = np.linspace(0, 1, 16)
+        if bi < NB - 1:
+            w[-16:] = np.linspace(1, 0, 16)
+        facc[sy0:sy1] += strip * w[:, None, None]
+        fw[sy0:sy1] += w[:, None]
+    filled = facc / np.maximum(fw, 1e-6)[..., None]
+    # re-light: impose the photo's broad sun/shade on the donor texture
+    Y = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    BR = max(30, W // 10)
+    Ybig = np.asarray(
+        Image.fromarray(np.clip(Y, 0, 255).astype(np.uint8)).filter(
+            ImageFilter.GaussianBlur(BR))
+    ).astype(np.float32)
+    tY = 0.299 * filled[..., 0] + 0.587 * filled[..., 1] + 0.114 * filled[..., 2]
+    tYbig = np.asarray(
+        Image.fromarray(np.clip(tY, 0, 255).astype(np.uint8)).filter(
+            ImageFilter.GaussianBlur(BR))
+    ).astype(np.float32)
+    ratio = np.clip(Ybig / np.maximum(tYbig, 1.0), 0.55, 1.7)
+    lit = np.clip(filled * ratio[..., None], 0, 255)
+    donor_med = np.median(tex.reshape(-1, 3), axis=0)
+    target = donor_med
+    if str(tone).lower() not in ("match", "auto", "match-photo", ""):
+        target = parse_tone(tone, donor_med)
+        scale = np.clip(target / np.maximum(donor_med, 1.0), 0.5, 1.8)
+        lit = np.clip(lit * scale[None, None, :], 0, 255)
+    hard, alpha = _clean_mask(lawn)
+    out = rgb * (1 - alpha[..., None]) + lit * alpha[..., None]
+    if strength < 1.0:
+        out = rgb * (1 - strength) + out * strength
+    dead_in = lawn & masks["dead"]
+    stats = {
+        "width": int(rgb.shape[1]),
+        "height": int(rgb.shape[0]),
+        "grass_pct": round(float(lawn.mean() * 100), 1),
+        "healthy_pct": round(float(strict_healthy.mean() * 100), 1),
+        "dead_pct": round(float(dead_in.mean() * 100), 1),
+        "healthy_tone_hex": _hex(donor_med),
+        "healthy_tone_rgb": [int(round(float(c))) for c in donor_med],
+        "dead_tone_hex": None,
+        "engine_used": engine,
+        "segmentation": {"source": "browser-segformer", "model_id": MODEL_ID},
+        "method_applied": "full-lawn-fresh-grass",
+        "grass_type": tex_key,
+        "tone_applied_hex": _hex(target),
+        "strength": strength,
+        "leftover_px": 0,
+    }
+    return {"image": np.clip(out, 0, 255).astype(np.uint8), "stats": stats,
+            "grass_mask": lawn, "dead": dead_in}
+
+
 def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
-                tone="match", strength: float = 1.0) -> dict:
+                tone="match", strength: float = 1.0,
+                grass="lush") -> dict:
     """
-    Full Lawn router: always the photo-true recolour (v3). The smooth
-    texture replacement (v2) kept reading as fake - flat, painted,
-    blurred felt - on real lawns, because it replaced the photo's own
-    grass. Recolour keeps the photo's own blades, mowing bands and
-    shade and only shifts the colour, so healthy grass stays itself
-    and brown patches become green versions of themselves. v2 is kept
-    below as dead reference code only.
+    Full Lawn router: lay a real fresh-grass texture over the whole
+    lawn (see _fresh_grass). Recolour (v3) is only the fallback when
+    no texture is requested or it fails to load - a colour shift alone
+    cannot make old patchy grass look like NEW grass.
     """
     rgb_f = rgb.astype(np.float32)
     masks = colour_masks(rgb_f)
@@ -977,8 +1132,9 @@ def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
         engine = "full-lawn-colourmask"
     else:
         lawn = lawn_mask.astype(bool)
-    h, sat, v = _hsv(rgb_f)
-    R, G, B = rgb_f[..., 0], rgb_f[..., 1], rgb_f[..., 2]
+    g = str(grass or "lush").lower()
+    if g in ("lush", "fine", "mowed"):
+        return _fresh_grass(rgb_f, lawn, g, tone, strength, engine)
     return _full_recolour(rgb_f, lawn, tone, strength, engine)
 
 
@@ -1045,7 +1201,8 @@ def handle_repair(body: bytes) -> tuple[dict, dict]:
             lawn = None
     if str(req.get("mode", "")).lower() == "full":
         result = repair_full(
-            rgb, lawn, tone=req.get("tone", "match"), strength=strength
+            rgb, lawn, tone=req.get("tone", "match"), strength=strength,
+            grass=req.get("grass", "lush"),
         )
     elif lawn is not None:
         result = repair_v2(
