@@ -961,10 +961,13 @@ def _full_recolour(rgb, lawn, tone, strength, engine):
 def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
                 tone="match", strength: float = 1.0) -> dict:
     """
-    Full Lawn router: if the lawn still has living grass to copy from,
-    use the smooth texture replacement (v2). If the lawn is (almost)
-    entirely dead - nothing real to copy - use the photo-true recolour
-    (v3), which keeps the photo's own shadows and blade detail.
+    Full Lawn router: always the photo-true recolour (v3). The smooth
+    texture replacement (v2) kept reading as fake - flat, painted,
+    blurred felt - on real lawns, because it replaced the photo's own
+    grass. Recolour keeps the photo's own blades, mowing bands and
+    shade and only shifts the colour, so healthy grass stays itself
+    and brown patches become green versions of themselves. v2 is kept
+    below as dead reference code only.
     """
     rgb_f = rgb.astype(np.float32)
     masks = colour_masks(rgb_f)
@@ -976,10 +979,7 @@ def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
         lawn = lawn_mask.astype(bool)
     h, sat, v = _hsv(rgb_f)
     R, G, B = rgb_f[..., 0], rgb_f[..., 1], rgb_f[..., 2]
-    healthy_frac = float((masks["healthy"] & lawn).sum()) / max(float(lawn.sum()), 1.0)
-    if healthy_frac < 0.10:
-        return _full_recolour(rgb_f, lawn, tone, strength, engine)
-    return _repair_full_v2(rgb, lawn_mask, tone=tone, strength=strength)
+    return _full_recolour(rgb_f, lawn, tone, strength, engine)
 
 
 # ------------------------------------------------------------------ HTTP plumbing (shared by handlers)
