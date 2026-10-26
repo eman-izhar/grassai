@@ -667,7 +667,7 @@ def _repair_full_v1(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
     masks = colour_masks(rgb)
     engine = "full-lawn-ai"
     if lawn_mask is None:
-        lawn = masks["grass_mask"]
+        lawn = masks["grass_colour"]
         engine = "full-lawn-colourmask"
     else:
         lawn = lawn_mask.astype(bool)
@@ -754,7 +754,7 @@ def _repair_full_v2(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
     masks = colour_masks(rgb)
     engine = "full-lawn-ai"
     if lawn_mask is None:
-        lawn = masks["grass_mask"]
+        lawn = masks["grass_colour"]
         engine = "full-lawn-colourmask"
     else:
         lawn = lawn_mask.astype(bool)
@@ -1128,7 +1128,7 @@ def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
     masks = colour_masks(rgb_f)
     engine = "full-lawn-ai"
     if lawn_mask is None:
-        lawn = masks["grass_mask"]
+        lawn = masks["grass_colour"]
         engine = "full-lawn-colourmask"
     else:
         lawn = lawn_mask.astype(bool)
