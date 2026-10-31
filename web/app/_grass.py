@@ -1033,11 +1033,13 @@ def _tile_band(tex, hh, W, T, rng):
     return acc / np.maximum(wacc, 1e-6)[..., None]
 
 
-def _texture_fill(rgb, lawn, tex_key, tone):
+def _texture_fill(rgb, lawn, tex_key, tone, tex_arr=None):
     """Fresh-grass texture laid over the lawn, perspective-scaled and
     re-lit from the photo's own light. Returns the lit texture image
-    (full frame; only the lawn area is meaningful) or None."""
-    tex = _load_texture(tex_key)
+    (full frame; only the lawn area is meaningful) or None. When the
+    user uploads their own grass sample, tex_arr carries it and the
+    bundled texture is ignored."""
+    tex = tex_arr if tex_arr is not None else _load_texture(tex_key)
     if tex is None or int(lawn.sum()) < 50:
         return None
     masks = colour_masks(rgb)
@@ -1092,15 +1094,18 @@ def _texture_fill(rgb, lawn, tex_key, tone):
     return lit
 
 
-def _hybrid_grass(rgb, lawn, tex_key, tone, strength, engine, mix=0.45):
+def _hybrid_grass(rgb, lawn, tex_key, tone, strength, engine, mix=0.45,
+                  tex_arr=None):
     """Hybrid: the photo's own recoloured grass (structure, mowing
     variation, light) blended with fresh-grass texture (density, new
     look). Pure texture alone degenerated into a flat carpet at real
     photo distance; pure recolour was 'just adding colour'. The blend
     keeps the lawn reading as THIS lawn, only thicker and newer.
-    Falls back to pure recolour if the texture cannot be loaded."""
+    When the user uploads their own grass sample, tex_arr IS the
+    texture - just that grass, nothing bundled. Falls back to pure
+    recolour if the texture cannot be loaded."""
     rec = _full_recolour(rgb, lawn, tone, 1.0, engine)
-    lit = _texture_fill(rgb, lawn, tex_key, tone)
+    lit = _texture_fill(rgb, lawn, tex_key, tone, tex_arr=tex_arr)
     if lit is None:
         if strength < 1.0:
             img = rgb * (1 - strength) + rec["image"] * strength
@@ -1127,7 +1132,7 @@ def _hybrid_grass(rgb, lawn, tex_key, tone, strength, engine, mix=0.45):
         "engine_used": engine,
         "segmentation": {"source": "browser-segformer", "model_id": MODEL_ID},
         "method_applied": "full-lawn-hybrid",
-        "grass_type": tex_key,
+        "grass_type": "custom" if tex_arr is not None else tex_key,
         "tone_applied_hex": rec["stats"]["tone_applied_hex"],
         "strength": strength,
         "leftover_px": 0,
@@ -1138,7 +1143,7 @@ def _hybrid_grass(rgb, lawn, tex_key, tone, strength, engine, mix=0.45):
 
 def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
                 tone="match", strength: float = 1.0,
-                grass="lush") -> dict:
+                grass="lush", ref_tex=None) -> dict:
     """
     Full Lawn router: hybrid (see _hybrid_grass) - the photo's own
     recoloured grass blended with fresh-grass texture. Pure texture
@@ -1155,6 +1160,9 @@ def repair_full(rgb: np.ndarray, lawn_mask: np.ndarray | None = None,
     else:
         lawn = lawn_mask.astype(bool)
     g = str(grass or "lush").lower()
+    if ref_tex is not None:
+        return _hybrid_grass(rgb_f, lawn, g, tone, strength, engine,
+                             tex_arr=ref_tex)
     if g in ("lush", "fine", "mowed"):
         return _hybrid_grass(rgb_f, lawn, g, tone, strength, engine)
     return _full_recolour(rgb_f, lawn, tone, strength, engine)
@@ -1221,10 +1229,25 @@ def handle_repair(body: bytes) -> tuple[dict, dict]:
                 lawn = cand
         except Exception:
             lawn = None
+    # User-supplied grass sample: use JUST that grass as the texture.
+    ref_tex = None
+    if req.get("grass_image"):
+        try:
+            ref = Image.open(
+                io.BytesIO(decode_image_field(req["grass_image"]))
+            ).convert("RGB")
+            w, h = ref.size
+            s = min(w, h)
+            ref = ref.crop(((w - s) // 2, (h - s) // 2,
+                            (w + s) // 2, (h + s) // 2)).resize(
+                                (640, 640), Image.LANCZOS)
+            ref_tex = np.asarray(ref).astype(np.float32)
+        except Exception:
+            ref_tex = None
     if str(req.get("mode", "")).lower() == "full":
         result = repair_full(
             rgb, lawn, tone=req.get("tone", "match"), strength=strength,
-            grass=req.get("grass", "lush"),
+            grass=req.get("grass", "lush"), ref_tex=ref_tex,
         )
     elif lawn is not None:
         result = repair_v2(

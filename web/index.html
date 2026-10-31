@@ -79,6 +79,13 @@
         <input type="range" id="strength" min="0" max="100" value="100" style="width:100%"></div>
       <div><label>&nbsp;</label><button id="run" disabled>Fix my grass</button></div>
     </div>
+    <div style="margin-top:12px;border:1px dashed #2e7d32;border-radius:10px;padding:10px">
+      <div><label>Your grass sample — for Full Lawn (optional)</label></div>
+      <div id="grassDrop" style="cursor:pointer;padding:8px 0"><span id="grassDropText">Tap here to add a photo of the grass YOU want 🌱</span><input type="file" id="grassFile" accept="image/*" hidden></div>
+      <img id="grassPreview" alt="Your grass sample" hidden style="max-height:90px;border-radius:8px">
+      <div style="margin-top:6px"><button id="grassClear" type="button" hidden>Remove sample</button>
+      <span id="grassNote" style="opacity:.8">Empty = use the Grass dropdown choice above.</span></div>
+    </div>
     <div id="log" style="margin-top:10px"></div>
   </div>
 
@@ -109,7 +116,7 @@
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
-let srcImg=null, srcDataURL=null;
+let srcImg=null, srcDataURL=null, srcGrass=null;
 const PRESETS={emerald:[30,140,60],"deep-forest":[30,107,46],"kentucky-blue":[62,122,52],"golden-dry":[120,138,62],lush:[46,139,46]};
 
 // ---------- backend status ----------
@@ -135,6 +142,20 @@ document.addEventListener("paste",e=>{
   }
 });
 $("strength").oninput=e=>$("sv").textContent=e.target.value+"%";
+// ---------- your grass sample ----------
+$("grassDrop").onclick=()=>$("grassFile").click();
+$("grassFile").onchange=()=>{
+  const f=$("grassFile").files[0]; if(!f) return;
+  const rd=new FileReader();
+  rd.onload=()=>{ srcGrass=rd.result; const pv=$("grassPreview"); pv.src=srcGrass; pv.hidden=false;
+    $("grassClear").hidden=false;
+    $("grassDropText").textContent="Your grass sample ✓ — tap to change it";
+    $("grassNote").textContent="Using YOUR grass (overrides the Grass dropdown)."; };
+  rd.readAsDataURL(f);
+};
+$("grassClear").onclick=()=>{ srcGrass=null; $("grassFile").value=""; $("grassPreview").hidden=true;
+  $("grassClear").hidden=true; $("grassDropText").textContent="Tap here to add a photo of the grass YOU want 🌱";
+  $("grassNote").textContent="Empty = use the Grass dropdown choice above."; };
 $("cmpRange").oninput=e=>{ $("topWrap").style.clipPath=`inset(0 0 0 ${e.target.value}%)`; };
 
 function loadFile(f){
@@ -172,7 +193,7 @@ $("run").onclick=async()=>{
         : mode==="full-lawn" ? "Re-laying the whole lawn with fresh grass…"
         : "Asking the AI backend…");
     const r=await fetch(isAI?aiUrl:"/api/repair",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({image:srcDataURL,mode:(mode==="full-lawn"?"full":mode),tone,grass,strength,...(lawnMask?{lawn_mask:lawnMask}:{})})});
+      body:JSON.stringify({image:srcDataURL,mode:(mode==="full-lawn"?"full":mode),tone,grass,strength,...(lawnMask?{lawn_mask:lawnMask}:{}),...(srcGrass?{grass_image:srcGrass}:{})})});
     if(!r.ok){ let msg="API "+r.status; try{ const ej=await r.json(); if(ej&&ej.error) msg=ej.error; }catch(_){ } throw new Error(msg); }
     const j=await r.json();
     const hdr={engine:r.headers.get("X-Grass-Engine"),dead:r.headers.get("X-Grass-Dead-Pct"),
